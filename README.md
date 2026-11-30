@@ -11,6 +11,7 @@ Sample workflow registry for [Conductor](https://github.com/microsoft/conductor)
 | `document-update` | Update an existing markdown document to incorporate a stated purpose, with technical and readability review cycles (loops back to the editor until both thresholds are met) |
 | `fusion` | Multi-model deliberation modelled on OpenRouter's Fusion Router: a panel of models from different labs answers independently in parallel, an analyst compares (never merges) their answers into consensus, contradictions, coverage gaps, unique insights and blind spots, and a synthesiser writes the final answer. A cheap gate lets trivial questions skip the panel |
 | `log-service-audit` | [Evidence-gated LogService audit](workflows/log-service-audit/README.md): isolated bug/dead-code/stability discovery, duplicate consolidation, then one candidate at a time through reproduction, verification, `needs triage` issue creation and cleanup |
+| `pr-monitor` | Monitor a GitHub repository's open pull requests and spawn detached `pr-review` workflows when a new non-draft PR is created (or moves from draft to ready) or a previously reviewed PR is updated and stays quiet for the debounce buffer (default 60m) |
 | `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded |
 | `sdd-design` | Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan) |
 | `sdd-plan` | Solution design + implementation plan with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge. Optional `design` input switches it to plan-only mode, consuming an existing design document (e.g. one produced by `sdd-design`) |
@@ -53,6 +54,43 @@ done plan continues where it stopped. A plan file the worktree lacks
 (uncommitted or unpushed) is copied in and committed on the branch with the
 first epic. The workflow never pushes, opens a pull request, or removes the
 worktree. The run's output reports its `worktree_path` and `branch`.
+
+### PR monitor behavior
+
+Run `pr-monitor` from the repository checkout you want to watch (typically with
+`--web-bg` or `/workflows:pr-monitor`). Each poll uses deterministic Python
+scripts (zero LLM tokens) and launches ready pull requests as detached
+`conductor run ... --web-bg` instances of `pr-review`, so human gates in one
+review never block monitoring or other PRs.
+
+- **New PRs**: Newly opened non-draft PRs, and draft PRs that transition to
+  ready-for-review, spawn a `pr-review` run immediately (or after
+  `new_pr_buffer` when configured).
+- **Previously reviewed PRs**: A PR you previously reviewed or commented on
+  (matched across all `gh` logins on the host) triggers a follow-up `pr-review`
+  when new commits are pushed, when your review is explicitly re-requested, or
+  (for non-approved reviews) when someone replies to your threads or comments.
+  Plain comments after an `APPROVED` review do not re-trigger unless new
+  commits or a re-review request arrive. Every new commit or reply resets the
+  `re_review_buffer` debounce timer (default `60m`) so authors pushing multiple
+  commits aren't reviewed mid-push.
+- **Startup baseline**: By default (`catch_up=false`), open non-draft PRs
+  present on first startup are baselined so only new PRs, draft-to-ready
+  transitions, and subsequent updates on reviewed PRs spawn reviews. Pass
+  `catch_up=true` to immediately queue existing unreviewed PRs and reviewed PRs
+  whose updates already passed `re_review_buffer`.
+- **Filtering & deduplication**: Excludes your own PRs (`include_own_prs=false`)
+  and bots (`include_bots=false`) by default; optionally restrict with
+  `only_requested=true`. Tracks active `pr-review` runs via `conductor status`
+  and caps concurrency with `max_concurrent_reviews` (default `3`, FIFO). State
+  persists at `~/.conductor/pr-monitor/<host>__<owner>__<repo>.json` (override
+  with `state_file`, reset with `reset_state=true`).
+
+```bash
+conductor run pr-monitor@sample --web-bg
+conductor run pr-monitor@sample --web-bg --input poll_interval=10m --input re_review_buffer=60m
+conductor run pr-monitor@sample --input catch_up=true --input dry_run=true --input max_polls=1
+```
 
 ### PR review behavior
 
@@ -177,6 +215,7 @@ starts a workflow on its own:
 | Plugin | Skill | Runs |
 |--------|-------|------|
 | `workflows` | `ship` | The `ship` workflow, in the background. Returns a run ID and dashboard URL |
+| `workflows` | `pr-monitor` | The `pr-monitor` workflow, watching the current repository and spawning `pr-review` runs |
 | `workflows` | `pr-review` | The `pr-review` workflow on an existing pull request |
 | `workflows` | `sdd-design` | The `sdd-design` workflow |
 | `workflows` | `sdd-plan` | The `sdd-plan` workflow |

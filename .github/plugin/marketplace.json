@@ -12,7 +12,7 @@
     {
       "name": "workflows",
       "source": "./workflows",
-      "description": "Invoke Conductor workflows from this registry as manually-run skills: ship, pr-review, sdd-design, sdd-plan, sdd-implement, and monitor, which watches a run and auto-recovers it from failures. Includes the Conductor MCP server.",
+      "description": "Invoke Conductor workflows from this registry as manually-run skills: ship, pr-monitor, pr-review, sdd-design, sdd-plan, sdd-implement, and monitor, which watches a run and auto-recovers it from failures. Includes the Conductor MCP server.",
       "version": "0.3.0",
       "author": {
         "name": "jrob5756"
@@ -27,6 +27,7 @@
         "mcp",
         "ship",
         "pull-request",
+        "pr-monitor",
         "pr-review",
         "sdd",
         "design",
@@ -36,6 +37,7 @@
       ],
       "skills": [
         "./skills/ship",
+        "./skills/pr-monitor",
         "./skills/pr-review",
         "./skills/sdd-design",
         "./skills/sdd-plan",

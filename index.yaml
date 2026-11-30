@@ -14,6 +14,9 @@ workflows:
   # fusion:
   #   description: "Multi-model deliberation modelled on OpenRouter's Fusion Router: a panel of models from different labs answers the question independently in parallel, an analyst compares (never merges) their answers into consensus, contradictions, coverage gaps, unique insights and blind spots, and a synthesiser writes the final answer. Includes a cheap gate so trivial questions skip the panel, and an optional targeted blind-spot round."
   #   path: workflows/fusion/workflow.yaml
+  pr-monitor:
+    description: "Monitors a GitHub repository's open pull requests and spawns detached pr-review workflows when a new non-draft PR is created (or moves from draft to ready) or a previously reviewed PR is updated and stays quiet for the debounce buffer (default 60m)."
+    path: workflows/pr-monitor/workflow.yaml
   pr-review:
     description: "Reviews open pull requests for repository fit and implementation quality in isolated worktrees. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded."
     path: workflows/pr-review/workflow.yaml
