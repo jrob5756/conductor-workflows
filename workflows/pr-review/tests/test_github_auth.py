@@ -181,6 +181,48 @@ class AccountSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(auth.AuthError, "authentication check"):
                 auth.gh(["api", "user"], {"GH_TOKEN": "secret-value"})
 
+    def run_pinned(self, user_responses):
+        responses = iter(user_responses)
+
+        def flaky_gh(args, env, deadline=None):
+            if args == ["api", "user"]:
+                response = next(responses)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            return self.fake_gh(args, env, deadline)
+
+        with patch.object(auth, "gh", side_effect=flaky_gh), patch.object(
+            auth.time, "sleep",
+        ) as sleep, patch.object(auth.os, "execve") as execute, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            auth.main(["github.com", "personal", "stored", "/scripts/post_review.py"])
+        return execute, sleep, out.getvalue()
+
+    def test_transient_identity_check_failure_is_retried(self):
+        timeout = auth.AuthError("GitHub CLI could not complete the authentication check.", transient=True)
+        execute, sleep, out = self.run_pinned([timeout, completed({"login": "personal"})])
+        self.assertEqual(out, "")
+        self.assertEqual(execute.call_args.args[2]["GH_TOKEN"], "secret-personal")
+        sleep.assert_called_once_with(auth.PINNED_RETRY_DELAYS[0])
+
+    def test_persistent_network_failure_reports_transient_without_executing(self):
+        offline = completed(code=1, error="error connecting to api.github.com")
+        execute, sleep, out = self.run_pinned([offline] * 3)
+        execute.assert_not_called()
+        self.assertEqual(sleep.call_count, len(auth.PINNED_RETRY_DELAYS))
+        result = json.loads(out)
+        self.assertTrue(result["auth_error"])
+        self.assertTrue(result["transient_error"])
+        self.assertIn("Could not reach GitHub to confirm personal after 3 attempt(s)", result["error"])
+        self.assertNotIn("secret-", out)
+
+    def test_rejected_credential_is_not_retried(self):
+        execute, sleep, out = self.run_pinned([completed(code=1, error="HTTP 401: Bad credentials")])
+        execute.assert_not_called()
+        sleep.assert_not_called()
+        self.assertFalse(json.loads(out)["transient_error"])
+
 
 class BootstrapTests(unittest.TestCase):
     def test_https_and_ssh_remote_parsing(self):

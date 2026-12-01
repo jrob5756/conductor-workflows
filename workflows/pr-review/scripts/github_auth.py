@@ -13,10 +13,16 @@ import time
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 COMMAND_TIMEOUT = 15
 PREFLIGHT_TIMEOUT = 90
+# A single slow or dropped gh call must not stop a review that may have run for
+# an hour, so the pinned identity check retries transient failures within this budget.
+PINNED_CHECK_BUDGET = 45
+PINNED_RETRY_DELAYS = (3, 10)
 
 
 class AuthError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
 
 
 def is_auth_failure(message: str) -> bool:
@@ -46,23 +52,26 @@ def gh(args: list[str], env: dict[str, str], deadline: float | None = None) -> s
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
-            raise AuthError("GitHub authentication preflight timed out.")
+            raise AuthError("GitHub authentication preflight timed out.", transient=True)
     try:
         return subprocess.run(
             ["gh", *args], env=env, capture_output=True, text=True, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise AuthError("GitHub CLI could not complete the authentication check.") from exc
+        raise AuthError(
+            "GitHub CLI could not complete the authentication check.", transient=True,
+        ) from exc
 
 
 def query(args: list[str], env: dict[str, str], deadline: float | None = None) -> dict:
     proc = gh(args, env, deadline)
     if proc.returncode:
-        raise AuthError(scrub(proc.stderr.strip() or "GitHub request failed.", env))
+        message = scrub(proc.stderr.strip() or "GitHub request failed.", env)
+        raise AuthError(message, transient=not is_auth_failure(message))
     try:
         value = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise AuthError("GitHub authentication check returned invalid JSON.") from exc
+        raise AuthError("GitHub authentication check returned invalid JSON.", transient=True) from exc
     if not isinstance(value, dict):
         raise AuthError("GitHub authentication check returned a non-object.")
     return value
@@ -159,8 +168,27 @@ def select_account(host: str, repository: str) -> tuple[dict, dict]:
 
 
 def pinned_environment(host: str, login: str, source: str) -> dict[str, str]:
-    env = account_environment(host, login, source)
-    if authenticated_login(env).casefold() != login.casefold():
+    deadline = time.monotonic() + PINNED_CHECK_BUDGET
+    delays = iter(PINNED_RETRY_DELAYS)
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            env = account_environment(host, login, source, deadline)
+            confirmed = authenticated_login(env, deadline)
+            break
+        except AuthError as exc:
+            if not exc.transient:
+                raise
+            delay = next(delays, None)
+            if delay is None or time.monotonic() + delay >= deadline:
+                raise AuthError(
+                    f"Could not reach GitHub to confirm {login} after {attempts} attempt(s): {exc} "
+                    "Nothing was executed; retry once GitHub is reachable.",
+                    transient=True,
+                ) from exc
+            time.sleep(delay)
+    if confirmed.casefold() != login.casefold():
         raise AuthError(f"The GitHub credential no longer belongs to {login}; nothing was executed.")
     env["PR_REVIEW_GH_HOST"] = host
     return env
@@ -181,8 +209,10 @@ def main(argv: list[str]) -> None:
             os.execve(sys.executable, [sys.executable, target, *args], env)
     except (AuthError, OSError) as exc:
         message = str(exc) if isinstance(exc, AuthError) else "Could not start the authenticated command."
+        transient = isinstance(exc, AuthError) and exc.transient
         print(json.dumps({
-            "ok": False, "auth_error": True, "error": message, "found": False,
+            "ok": False, "auth_error": True, "transient_error": transient,
+            "error": message, "found": False,
             "notes": message, "summary": message, "issues": [message], "can_merge": False,
         }))
 
