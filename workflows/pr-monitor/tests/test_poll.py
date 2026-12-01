@@ -424,6 +424,39 @@ class PollStateMachineTests(unittest.TestCase):
         )
         self.assertEqual([item["number"] for item in r3["ready_prs"]], [50])
 
+    def test_failed_initial_review_retries_only_after_head_moves_and_buffer(self):
+        state = empty_state("org/repo")
+        state["initialized_at"] = iso(T0 - timedelta(hours=3))
+        state["prs"]["63"] = {
+            "number": 63,
+            "first_ready_at": iso(T0 - timedelta(minutes=30)),
+            "ready_trigger": "draft_ready",
+            "last_spawned_sha": "sha1",
+            "last_spawned_reason": "draft_ready",
+            "last_run_status": "failed",
+            "observed_head_sha": "sha1",
+        }
+
+        def poll_at(pr, now):
+            return evaluate_poll(
+                open_prs=[pr], state=state, config=base_config(),
+                running_by_id={}, running_by_pid={}, completed_by_id={}, now=now,
+            )
+
+        same_head = poll_at(make_pr(63, head_sha="sha1", pushed_at=T0 - timedelta(minutes=40)), T0)
+        self.assertEqual(same_head["ready_prs"], [])
+        self.assertEqual(same_head["debouncing_prs"], [])
+
+        moved = make_pr(63, head_sha="sha2", pushed_at=T0 - timedelta(minutes=25))
+        waiting = poll_at(moved, T0)
+        self.assertEqual(waiting["ready_prs"], [])
+        self.assertEqual(waiting["debouncing_prs"][0]["reason"], "updated_after_attempt")
+        self.assertEqual(waiting["debouncing_prs"][0]["remaining_seconds"], 35 * 60)
+
+        ready = poll_at(moved, T0 + timedelta(minutes=35))
+        self.assertEqual([item["reason"] for item in ready["ready_prs"]], ["updated_after_attempt"])
+        self.assertEqual(ready["ready_prs"][0]["head_sha"], "sha2")
+
     def test_max_concurrent_reviews_caps_fifo_and_prunes_closed_prs(self):
         state = empty_state("org/repo")
         state["initialized_at"] = iso(T0 - timedelta(hours=3))

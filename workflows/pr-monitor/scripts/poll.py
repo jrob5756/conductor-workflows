@@ -838,9 +838,45 @@ def evaluate_poll(
             prs_map[pr_key] = entry
             continue
 
-        # Already spawned an initial review for this PR? Don't re-spawn unless it gets reviewed on GitHub
-        if entry.get("last_spawned_sha") and entry.get("last_spawned_reason") in ("new_pr", "draft_ready"):
+        # An earlier attempt that never produced a GitHub review (failed, stopped, or the head
+        # moved mid-review) is retried only once the head moves past the attempted commit and
+        # stays quiet for the re-review buffer, so a failure on one commit cannot loop.
+        last_spawned_sha = str(entry.get("last_spawned_sha") or "")
+        if last_spawned_sha:
             entry["was_draft"] = False
+            if not head_sha or last_spawned_sha == head_sha:
+                entry["debounce_since"] = ""
+                prs_map[pr_key] = entry
+                continue
+            pushed_dt = parse_iso(sig["head_pushed_at"])
+            if pushed_dt is not None and pushed_dt <= now:
+                anchor_iso = to_iso(pushed_dt)
+            else:
+                anchor_iso = str(entry.get("observed_head_at") or now_iso)
+            anchor_dt = clamp_iso(anchor_iso, now)
+            entry["debounce_since"] = to_iso(anchor_dt)
+            elapsed = (now - anchor_dt).total_seconds()
+            if elapsed >= re_review_buffer_s:
+                ready_candidates.append({
+                    "number": number,
+                    "title": sig["title"],
+                    "url": sig["url"],
+                    "author": sig["author"],
+                    "head_sha": head_sha,
+                    "reason": "updated_after_attempt",
+                    "triggers": ["new_commits"],
+                    "activity_at": to_iso(anchor_dt),
+                    "sort_key": to_iso(anchor_dt),
+                })
+            else:
+                debouncing_prs.append({
+                    "number": number,
+                    "title": sig["title"],
+                    "reason": "updated_after_attempt",
+                    "triggers": ["new_commits"],
+                    "remaining_seconds": int(re_review_buffer_s - elapsed),
+                    "ready_at": to_iso(anchor_dt + timedelta(seconds=re_review_buffer_s)),
+                })
             prs_map[pr_key] = entry
             continue
 
