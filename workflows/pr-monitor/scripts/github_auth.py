@@ -13,10 +13,15 @@ import time
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 COMMAND_TIMEOUT = 15
 PREFLIGHT_TIMEOUT = 90
+# Hands a transient identity-check failure to the wrapped script so it is counted
+# against the consecutive-error limit instead of opening the authentication gate.
+PREFLIGHT_ERROR_VARIABLE = "PR_MONITOR_PREFLIGHT_ERROR"
 
 
 class AuthError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
 
 
 def is_auth_failure(message: str) -> bool:
@@ -47,23 +52,26 @@ def gh(args: list[str], env: dict[str, str], deadline: float | None = None) -> s
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
-            raise AuthError("GitHub authentication preflight timed out.")
+            raise AuthError("GitHub authentication preflight timed out.", transient=True)
     try:
         return subprocess.run(
             ["gh", *args], env=env, capture_output=True, text=True, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise AuthError("GitHub CLI could not complete the authentication check.") from exc
+        raise AuthError(
+            "GitHub CLI could not complete the authentication check.", transient=True,
+        ) from exc
 
 
 def query(args: list[str], env: dict[str, str], deadline: float | None = None) -> dict:
     proc = gh(args, env, deadline)
     if proc.returncode:
-        raise AuthError(scrub(proc.stderr.strip() or "GitHub request failed.", env))
+        message = scrub(proc.stderr.strip() or "GitHub request failed.", env)
+        raise AuthError(message, transient=not is_auth_failure(message))
     try:
         value = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise AuthError("GitHub authentication check returned invalid JSON.") from exc
+        raise AuthError("GitHub authentication check returned invalid JSON.", transient=True) from exc
     if not isinstance(value, dict):
         raise AuthError("GitHub authentication check returned a non-object.")
     return value
@@ -71,7 +79,8 @@ def query(args: list[str], env: dict[str, str], deadline: float | None = None) -
 
 def clean_environment() -> dict[str, str]:
     env = dict(os.environ)
-    for name in (*TOKEN_VARIABLES, "GH_DEBUG", "GH_REPO", "PR_MONITOR_GH_HOST"):
+    for name in (*TOKEN_VARIABLES, "GH_DEBUG", "GH_REPO", "PR_MONITOR_GH_HOST",
+                 PREFLIGHT_ERROR_VARIABLE):
         env.pop(name, None)
     env["GH_PROMPT_DISABLED"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -174,7 +183,14 @@ def main(argv: list[str]) -> None:
         if len(argv) < 4:
             raise AuthError("Expected host, login, credential source, and script path.")
         host, login, source, target, *args = argv
-        env = pinned_environment(host, login, source)
+        try:
+            env = pinned_environment(host, login, source)
+        except AuthError as exc:
+            if not exc.transient:
+                raise
+            # The target runs without a credential and only records the failure.
+            env = clean_environment()
+            env[PREFLIGHT_ERROR_VARIABLE] = str(exc)
         os.execve(sys.executable, [sys.executable, target, *args], env)
     except (AuthError, OSError) as exc:
         message = str(exc) if isinstance(exc, AuthError) else "Could not start the authenticated command."

@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from durations import format_duration
-from github_auth import is_auth_failure
+from github_auth import PREFLIGHT_ERROR_VARIABLE, is_auth_failure
 from state import empty_state, load_state, save_state, state_lock
 
 MAX_CONSECUTIVE_ERRORS = 5
@@ -965,6 +965,9 @@ def main() -> None:
         })
 
     try:
+        preflight_error = os.environ.get(PREFLIGHT_ERROR_VARIABLE)
+        if preflight_error:
+            raise PollError(preflight_error)
         open_prs = fetch_open_prs_graphql(name_with_owner)
         running_by_id, running_by_pid, completed_by_id = fetch_conductor_status()
         with state_lock(state_path):
