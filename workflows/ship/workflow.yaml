@@ -825,7 +825,14 @@ agents:
       ## Reporting
 
       Set `complete: true` only when the plan is fully implemented **and** the
-      verification commands pass. If something is genuinely blocked — a missing
+      verification commands pass. A failure that the unchanged base branch
+      also produces on this machine (for example, platform-only tests or
+      type diagnostics that only CI's operating systems can satisfy) does not
+      count against completion, but only once you have reproduced it on a clean
+      checkout of the base and confirmed your change adds no new failure. List
+      those failures and that evidence in `verification`, not in `blockers`.
+      Every other failing check means `complete: false`.
+      If something is genuinely blocked — a missing
       credential, a failing test you cannot reach, a decision that was never
       settled — set `complete: false`, put the specifics in `blockers`, and say
       what you tried. An honest incomplete report is useful. A false completion
@@ -835,7 +842,7 @@ agents:
     output:
       complete:
         type: boolean
-        description: True only when the plan is fully implemented and the verification commands pass
+        description: True only when the plan is fully implemented and the verification commands pass, apart from failures reproduced identically on the unchanged base branch
       round:
         type: number
         description: Which implementation round this was, starting at 1
@@ -1097,6 +1104,12 @@ agents:
       including a finding you disagreed with — belongs in `unresolved` with the
       reason. A false green here is what lets an autopilot run merge the exact
       defect the review caught.
+
+      "The checks pass" excludes failures the unchanged base branch also
+      produces on this machine, once you have reproduced them on a clean
+      checkout of the base and confirmed the branch adds no new failure. Report
+      them and that evidence in `verification`. They are not findings, so they
+      never go in `unresolved`; CI on the pull request is the gate for them.
     output:
       all_resolved:
         type: boolean
@@ -1581,7 +1594,8 @@ agents:
       or a check fails and you cannot see why, set `resolved: false`, list the
       specifics in `unresolved`, and leave the working tree in a state a human
       can pick up. A false green here merges an unverified resolution into the
-      default branch.
+      default branch. A failure the base branch reproduces identically on this
+      machine does not count as a failing check; report it in `verification`.
 
       Set `round` to {% if conflict_resolver is defined and conflict_resolver.output %}{{ conflict_resolver.output.round + 1 }}{% else %}1{% endif %}.
     output:
