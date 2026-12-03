@@ -18,7 +18,7 @@ Public workflow registry for [Conductor](https://github.com/microsoft/conductor)
 
 ```bash
 # Add this registry
-conductor registry add public jrob5756/workflows-public --default
+conductor registry add public jrob5756/conductor-workflows --default
 
 # List workflows
 conductor registry list public
@@ -75,7 +75,7 @@ it is filed.
   installed engine source and, for this registry's own workflows, the workflow
   file. It classifies the problem as an `engine` bug (filed in
   `microsoft/conductor`), a `workflow` bug (filed in
-  `jrob5756/workflows-public`), an `environment` problem, or `noise`, checks
+  `jrob5756/conductor-workflows`), an `environment` problem, or `noise`, checks
   newer releases and existing issues, and drafts a generic issue or a comment on
   a duplicate.
 - **Privacy**: tool arguments and results, prompts, messages, reasoning, inputs
@@ -214,8 +214,8 @@ This repo is also a plugin marketplace, so workflows can be invoked as skills
 from Copilot CLI / VS Code and Claude Code.
 
 ```text
-/plugin marketplace add jrob5756/workflows-public
-/plugin install workflows@workflows-public
+/plugin marketplace add jrob5756/conductor-workflows
+/plugin install workflows@conductor-workflows
 ```
 
 Then invoke a workflow directly. Every skill is manual only, so the model never

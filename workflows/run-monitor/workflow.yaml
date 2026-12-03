@@ -66,7 +66,7 @@
 # Routing
 #   Engine bugs go to `engine_repo` (microsoft/conductor), bugs in this
 #   registry's own workflows go to `workflows_repo`
-#   (jrob5756/workflows-public). Each issue carries the problem's
+#   (jrob5756/conductor-workflows). Each issue carries the problem's
 #   fingerprint, so later runs find it and never file it twice; the analyst
 #   also searches for an existing issue and comments there instead.
 #
@@ -144,7 +144,7 @@ workflow:
     workflows_repo:
       type: string
       required: false
-      default: jrob5756/workflows-public
+      default: jrob5756/conductor-workflows
       description: Where bugs in this registry's own workflows are filed. Bugs in workflows outside this registry are never filed.
     autopilot:
       type: boolean

@@ -1,6 +1,6 @@
 # workflows (Copilot / Claude Code plugin)
 
-Invokes Conductor workflows from the [`workflows-public`](https://github.com/jrob5756/workflows-public)
+Invokes Conductor workflows from the [`conductor-workflows`](https://github.com/jrob5756/conductor-workflows)
 registry as skills.
 
 ## What this plugin contains
@@ -27,8 +27,8 @@ drift apart.
 ## Install
 
 ```text
-/plugin marketplace add jrob5756/workflows-public
-/plugin install workflows@workflows-public
+/plugin marketplace add jrob5756/conductor-workflows
+/plugin install workflows@conductor-workflows
 ```
 
 ## Use
@@ -82,7 +82,7 @@ and `CronCreate` or `/loop` in Claude Code.
   server reads its catalogue only at startup):
 
   ```bash
-  conductor registry add public jrob5756/workflows-public --default
+  conductor registry add public jrob5756/conductor-workflows --default
   ```
 
 - Each workflow's own requirements: `git`, `gh` (authenticated), `python3`, and

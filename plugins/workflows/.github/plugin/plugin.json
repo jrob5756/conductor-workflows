@@ -1,12 +1,12 @@
 {
   "name": "workflows",
-  "description": "Invoke Conductor workflows from the workflows-public registry as manually-run skills, plus the Conductor MCP server. Ships ship (issue to merged PR), pr-review, sdd-design, sdd-plan and sdd-implement, and monitor, which watches a run and recovers it from failures.",
+  "description": "Invoke Conductor workflows from the conductor-workflows registry as manually-run skills, plus the Conductor MCP server. Ships ship (issue to merged PR), pr-review, sdd-design, sdd-plan and sdd-implement, and monitor, which watches a run and recovers it from failures.",
   "version": "0.6.0",
   "author": {
     "name": "jrob5756"
   },
-  "homepage": "https://github.com/jrob5756/workflows-public",
-  "repository": "https://github.com/jrob5756/workflows-public",
+  "homepage": "https://github.com/jrob5756/conductor-workflows",
+  "repository": "https://github.com/jrob5756/conductor-workflows",
   "license": "MIT",
   "keywords": [
     "conductor",

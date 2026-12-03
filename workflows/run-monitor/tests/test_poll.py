@@ -80,7 +80,7 @@ class PollScanTests(unittest.TestCase):
 
 
 class FinishCaseTests(unittest.TestCase):
-    CFG = {"engine_repo": "microsoft/conductor", "workflows_repo": "jrob5756/workflows-public",
+    CFG = {"engine_repo": "microsoft/conductor", "workflows_repo": "jrob5756/conductor-workflows",
            "conductor_version": "0.1.47"}
 
     def test_filing_refuses_a_leaky_draft_without_calling_gh(self):

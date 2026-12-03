@@ -1,10 +1,10 @@
 {
-  "name": "workflows-public",
+  "name": "conductor-workflows",
   "owner": {
     "name": "jrob5756"
   },
   "metadata": {
-    "description": "Plugin marketplace for the workflows-public registry — skills that invoke Conductor multi-agent workflows",
+    "description": "Plugin marketplace for the conductor-workflows registry — skills that invoke Conductor multi-agent workflows",
     "version": "0.6.0",
     "pluginRoot": "./plugins"
   },
@@ -17,8 +17,8 @@
       "author": {
         "name": "jrob5756"
       },
-      "homepage": "https://github.com/jrob5756/workflows-public",
-      "repository": "https://github.com/jrob5756/workflows-public",
+      "homepage": "https://github.com/jrob5756/conductor-workflows",
+      "repository": "https://github.com/jrob5756/conductor-workflows",
       "license": "MIT",
       "keywords": [
         "conductor",

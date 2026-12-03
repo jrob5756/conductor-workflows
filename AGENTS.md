@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Repository overview
 
-This is the public workflow registry for [Conductor](https://github.com/microsoft/conductor) (registry name `public`), and a plugin marketplace. Personal monitors tied to one machine or account live in the private registry, `jrob5756/workflows-private` (registry name `private`). It contains:
+This is the public workflow registry for [Conductor](https://github.com/microsoft/conductor) (registry name `public`), and a plugin marketplace. Personal monitors tied to one machine or account live in the private registry, `jrob5756/conductor-workflows-private` (registry name `private`). It contains:
 
 - `index.yaml` — registry index listing available workflows
 - `workflows/` — workflow definitions (YAML)

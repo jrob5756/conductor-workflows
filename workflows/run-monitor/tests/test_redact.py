@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from leak_check import check  # noqa: E402
 from redact import Redactor, find_leaks  # noqa: E402
 
-ALLOWED = ["microsoft/conductor", "jrob5756/workflows-public"]
+ALLOWED = ["microsoft/conductor", "jrob5756/conductor-workflows"]
 ENGINE = "/opt/tools/lib/site-packages/conductor"
 
 
@@ -33,12 +33,12 @@ class RedactorTests(unittest.TestCase):
     def test_public_engine_and_workflow_paths_and_allowed_repos_survive(self):
         text = self.redactor.text(
             f"{ENGINE}/engine/workflow.py and /Users/alice/.conductor/cache/registries/x/abc/workflows/ship/workflow.yaml "
-            "see https://github.com/microsoft/conductor/issues/5 and jrob5756/workflows-public#3"
+            "see https://github.com/microsoft/conductor/issues/5 and jrob5756/conductor-workflows#3"
         )
         self.assertIn("conductor/engine/workflow.py", text)
         self.assertIn("workflows/ship/workflow.yaml", text)
         self.assertIn("https://github.com/microsoft/conductor/issues/5", text)
-        self.assertIn("jrob5756/workflows-public#3", text)
+        self.assertIn("jrob5756/conductor-workflows#3", text)
         self.assertNotIn("alice", text)
         lookalike = self.redactor.text("microsoft/conductor-internal#2 https://github.com/microsoft/conductor-internal")
         self.assertNotIn("conductor-internal", lookalike)
@@ -49,7 +49,7 @@ class RedactorTests(unittest.TestCase):
                            allowed_repos=ALLOWED)
         self.assertEqual(leaks, ["email address", "home or temporary directory path", "local username",
                                  "private repository reference"])
-        self.assertEqual(find_leaks("Filed in jrob5756/workflows-public by the monitor.",
+        self.assertEqual(find_leaks("Filed in jrob5756/conductor-workflows by the monitor.",
                                     {"jrob5756": "GitHub login"}, allowed_repos=ALLOWED), [])
 
 
@@ -62,7 +62,7 @@ class LeakCheckDecisionTests(unittest.TestCase):
 
     def test_verdict_picks_the_repository(self):
         self.assertEqual(self.decide(verdict="engine")["target_repo"], "microsoft/conductor")
-        self.assertEqual(self.decide(verdict="workflow")["target_repo"], "jrob5756/workflows-public")
+        self.assertEqual(self.decide(verdict="workflow")["target_repo"], "jrob5756/conductor-workflows")
 
     def test_private_workflow_bugs_and_foreign_duplicates_are_refused(self):
         private = check({"verdict": "workflow", "title": "t", "body": self.BODY}, {}, public=False,
