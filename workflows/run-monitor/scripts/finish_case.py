@@ -19,7 +19,7 @@ import subprocess
 from common import case_dir, emit, load_state, read_stdin_json, save_state, state_lock, to_iso, utc_now
 from redact import find_leaks
 
-WORKFLOW_URL = "https://github.com/jrob5756/conductor-workflows/tree/main/workflows/run-monitor"
+WORKFLOW_URL = "https://github.com/jrob5756/workflows-public/tree/main/workflows/run-monitor"
 STATUS = {"dismiss": "dismissed", "skip": "skipped", "mute": "muted", "file": "filed"}
 
 

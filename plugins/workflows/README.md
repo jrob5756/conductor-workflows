@@ -1,6 +1,6 @@
 # workflows (Copilot / Claude Code plugin)
 
-Invokes Conductor workflows from the [`conductor-workflows`](https://github.com/jrob5756/conductor-workflows)
+Invokes Conductor workflows from the [`workflows-public`](https://github.com/jrob5756/workflows-public)
 registry as skills.
 
 ## What this plugin contains
@@ -8,10 +8,7 @@ registry as skills.
 | Skill | Runs |
 |-------|------|
 | `ship` | The `ship` workflow: takes an existing GitHub issue to a merged pull request |
-| `pr-monitor` | The `pr-monitor` workflow: watches a repository's open PRs and spawns detached `pr-review` runs for new PRs and debounced updates to reviewed PRs |
 | `pr-review` | The `pr-review` workflow on an existing pull request |
-| `inbox-monitor` | The `inbox-monitor` workflow: watches Teams and Outlook, researches the questions worth answering, and posts drafted replies as cards in your Teams self chat |
-| `run-monitor` | The `run-monitor` workflow: watches your local Conductor runs and drafts privacy-safe issues for the bugs it finds, each approved by you before filing |
 | `sdd-design` | The `sdd-design` workflow: a reviewed solution design document |
 | `sdd-plan` | The `sdd-plan` workflow: design plus implementation plan, or the plan only from an existing design |
 | `sdd-implement` | The `sdd-implement` workflow: implements a plan epic by epic in its own git worktree |
@@ -30,23 +27,23 @@ drift apart.
 ## Install
 
 ```text
-/plugin marketplace add jrob5756/conductor-workflows
-/plugin install workflows@conductor-workflows
+/plugin marketplace add jrob5756/workflows-public
+/plugin install workflows@workflows-public
 ```
 
 ## Use
 
 ```text
 /workflows:ship 123
-/workflows:pr-monitor every 5m buffer 60m
 /workflows:pr-review owner/repo#45 no merge
-/workflows:run-monitor every 10m
-/workflows:inbox-monitor no mail
 /workflows:sdd-design Add OAuth2 login output docs/auth.design.md
 /workflows:sdd-plan Add OAuth2 login design docs/auth.design.md
 /workflows:sdd-implement docs/auth.plan.md
 /workflows:monitor
 ```
+
+Monitor workflows such as `run-monitor` have no skill; run them in the
+background under conductor-service instead.
 
 The launcher skills start the workflow in the background, report its run ID
 and dashboard URL, and stop. Answer gates and questions in the dashboard.
@@ -85,7 +82,7 @@ and `CronCreate` or `/loop` in Claude Code.
   server reads its catalogue only at startup):
 
   ```bash
-  conductor registry add conductor-workflows jrob5756/conductor-workflows
+  conductor registry add public jrob5756/workflows-public --default
   ```
 
 - Each workflow's own requirements: `git`, `gh` (authenticated), `python3`, and

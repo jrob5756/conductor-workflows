@@ -38,6 +38,7 @@ from detect import (
 )
 
 ABANDON_AFTER_SECONDS = 7 * 86400
+BACKLOG_WARNING = 20
 MAX_OCCURRENCES = 5
 # Statuses that a recurrence puts back in the queue. Everything else (queued,
 # analyzing, filed, dismissed, muted, blocked) only bumps the counter.
@@ -174,6 +175,12 @@ def summarize(found: list[dict], queued: int, polls: int, waiting: int) -> str:
     return f"Poll #{polls}: {len(found)} new occurrence(s) ({detail}); {queued} newly queued, {waiting} waiting."
 
 
+def health(queued: int) -> dict:
+    """Degraded when cases pile up faster than they are analyzed."""
+    issues = [f"{queued} problems are waiting for analysis"] if queued > BACKLOG_WARNING else []
+    return {"status": "degraded" if issues else "ok", "issues": issues}
+
+
 def main() -> None:
     cfg = read_stdin_json()
     state_path = Path(str(cfg.get("state_file") or ""))
@@ -238,6 +245,7 @@ def main() -> None:
             "new_findings": findings,
             "session_polls": polls,
             "consecutive_errors": 0,
+            "health": health(len(state["queue"])),
             "summary": summary,
         })
     except Exception as exc:  # noqa: BLE001 - every failure is reported and counted

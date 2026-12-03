@@ -12,11 +12,25 @@ import json
 from pathlib import Path
 import re
 
-from common import case_dir, emit, load_state, read_stdin_json, save_state, state_lock, to_iso, utc_now, write_private
+from common import case_dir, emit, load_state, parse_iso, read_stdin_json, save_state, state_lock, to_iso, utc_now, write_private
 from redact import find_leaks
 
 MAX_ATTEMPTS = 3
 FILEABLE = ("engine", "workflow")
+SUPERVISOR_STATE = Path.home() / ".conductor" / "supervisor-monitor" / "state.json"
+SUPERVISOR_FRESH_SECONDS = 3600
+
+
+def handed_to_supervisor(workflow: str, *, path: Path = SUPERVISOR_STATE, now=None) -> bool:
+    """True when a running supervisor watches this workflow; it fixes such bugs locally instead."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    last = parse_iso(state.get("last_poll_at")) if isinstance(state, dict) else None
+    if last is None or ((now or utc_now()) - last).total_seconds() > SUPERVISOR_FRESH_SECONDS:
+        return False
+    return bool(workflow) and workflow in (state.get("watch") or [])
 
 
 def check(draft: dict, removed: dict[str, str], *, public: bool, engine_repo: str, workflows_repo: str) -> dict:
@@ -61,7 +75,10 @@ def main() -> None:
     case["attempts"] = int(case.get("attempts") or 0) + 1
     write_private(folder / "case.json", json.dumps(case, indent=2))
 
-    private_workflow_bug = "a bug in a private workflow is not filed publicly" in result["problems"]
+    if str((cfg.get("draft") or {}).get("verdict") or "") == "workflow" and handed_to_supervisor(str(case.get("workflow") or "")):
+        result["problems"].append("handed to the supervisor, which fixes this workflow locally")
+    private_workflow_bug = any(p.startswith(("a bug in a private workflow", "handed to the supervisor"))
+                               for p in result["problems"])
     clean = not result["leaks"] and not result["problems"]
     retry = not clean and not private_workflow_bug and case["attempts"] < MAX_ATTEMPTS
     blocked = not clean and not retry

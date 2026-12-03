@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Repository overview
 
-This is a sample workflow registry for [Conductor](https://github.com/microsoft/conductor), and a plugin marketplace. It contains:
+This is the public workflow registry for [Conductor](https://github.com/microsoft/conductor) (registry name `public`), and a plugin marketplace. Personal monitors tied to one machine or account live in the private registry, `jrob5756/workflows-private` (registry name `private`). It contains:
 
 - `index.yaml` — registry index listing available workflows
 - `workflows/` — workflow definitions (YAML)
@@ -17,6 +17,7 @@ This is a sample workflow registry for [Conductor](https://github.com/microsoft/
 - Workflow files live under `workflows/` and are referenced from `index.yaml`.
 - Keep `README.md` in sync with `index.yaml` when adding, removing, or renaming workflows.
 - Use lowercase, hyphen-separated names for workflow ids (e.g., `sdd-design`).
+- Long-running monitor workflows end in `-monitor` (e.g., `run-monitor`), and so does their folder.
 - Prefer YAML over JSON for workflow definitions.
 
 ## Plugins and skills
@@ -26,6 +27,7 @@ This is a sample workflow registry for [Conductor](https://github.com/microsoft/
 - The plugin/skill pair determines the invocation: `plugins/workflows/skills/ship` is invoked as `/workflows:ship`.
 - **Skills must not bundle copies of workflow YAML.** Resolve workflows through the Conductor registry (the `conductor` MCP server's workflow tools, or `conductor run <id>@<registry>`) so a skill and its workflow cannot drift apart.
 - Workflow skills are manual only: set `disable-model-invocation: true` in their frontmatter.
+- Monitor workflows get no skill; they run in the background under conductor-service (`~/.conductor/service.yaml`).
 - A skill that wraps a workflow must never answer the user's request itself when the workflow fails — the orchestration is the point, so it reports the error and stops.
 
 ## Validating changes

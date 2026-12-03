@@ -349,6 +349,7 @@ def main() -> None:
         write_private(folder / "removed.json", json.dumps(redactor.removed, indent=2))
         write_private(folder / "case.json", json.dumps({
             "case_id": case_id, "fingerprint": fp, "public": bool(public_path), "attempts": 0,
+            "workflow": occ["workflow"],
         }, indent=2))
         with state_lock(state_path):
             remaining = len(load_state(state_path)["queue"])

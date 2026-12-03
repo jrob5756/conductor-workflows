@@ -80,7 +80,7 @@ class PollScanTests(unittest.TestCase):
 
 
 class FinishCaseTests(unittest.TestCase):
-    CFG = {"engine_repo": "microsoft/conductor", "workflows_repo": "jrob5756/conductor-workflows",
+    CFG = {"engine_repo": "microsoft/conductor", "workflows_repo": "jrob5756/workflows-public",
            "conductor_version": "0.1.47"}
 
     def test_filing_refuses_a_leaky_draft_without_calling_gh(self):
@@ -115,3 +115,23 @@ class FinishCaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SupervisorHandOffTests(unittest.TestCase):
+    def test_workflow_bugs_go_to_an_active_supervisor_that_watches_them(self):
+        import leak_check
+        from common import to_iso, utc_now
+        from datetime import timedelta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"last_poll_at": to_iso(utc_now()), "watch": ["inbox-monitor"]}))
+            self.assertTrue(leak_check.handed_to_supervisor("inbox-monitor", path=path))
+            self.assertFalse(leak_check.handed_to_supervisor("ship", path=path))
+            stale = utc_now() + timedelta(hours=2)
+            self.assertFalse(leak_check.handed_to_supervisor("inbox-monitor", path=path, now=stale))
+            self.assertFalse(leak_check.handed_to_supervisor("inbox-monitor", path=Path(tmp) / "missing.json"))
+
+    def test_backlog_is_reported_as_degraded_health(self):
+        self.assertEqual(poll.health(3)["status"], "ok")
+        self.assertEqual(poll.health(poll.BACKLOG_WARNING + 1)["status"], "degraded")

@@ -1,24 +1,24 @@
 {
-  "name": "conductor-workflows",
+  "name": "workflows-public",
   "owner": {
     "name": "jrob5756"
   },
   "metadata": {
-    "description": "Plugin marketplace for the conductor-workflows registry — skills that invoke Conductor multi-agent workflows",
-    "version": "0.5.0",
+    "description": "Plugin marketplace for the workflows-public registry — skills that invoke Conductor multi-agent workflows",
+    "version": "0.6.0",
     "pluginRoot": "./plugins"
   },
   "plugins": [
     {
       "name": "workflows",
       "source": "./workflows",
-      "description": "Invoke Conductor workflows from this registry as manually-run skills: ship, pr-monitor, pr-review, run-monitor, inbox-monitor, sdd-design, sdd-plan, sdd-implement, and monitor, which watches a run and auto-recovers it from failures. Includes the Conductor MCP server.",
-      "version": "0.5.0",
+      "description": "Invoke Conductor workflows from this registry as manually-run skills: ship, pr-review, sdd-design, sdd-plan, sdd-implement, and monitor, which watches a run and auto-recovers it from failures. Includes the Conductor MCP server.",
+      "version": "0.6.0",
       "author": {
         "name": "jrob5756"
       },
-      "homepage": "https://github.com/jrob5756/conductor-workflows",
-      "repository": "https://github.com/jrob5756/conductor-workflows",
+      "homepage": "https://github.com/jrob5756/workflows-public",
+      "repository": "https://github.com/jrob5756/workflows-public",
       "license": "MIT",
       "keywords": [
         "conductor",
@@ -27,12 +27,7 @@
         "mcp",
         "ship",
         "pull-request",
-        "pr-monitor",
         "pr-review",
-        "run-monitor",
-        "inbox-monitor",
-        "teams",
-        "outlook",
         "sdd",
         "design",
         "planning",
@@ -41,10 +36,7 @@
       ],
       "skills": [
         "./skills/ship",
-        "./skills/pr-monitor",
         "./skills/pr-review",
-        "./skills/run-monitor",
-        "./skills/inbox-monitor",
         "./skills/sdd-design",
         "./skills/sdd-plan",
         "./skills/sdd-implement",

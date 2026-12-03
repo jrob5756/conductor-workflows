@@ -2,15 +2,6 @@ workflows:
   document-review:
     description: "Review-only workflow that scores a markdown document on technical accuracy and readability, short-circuiting if the technical score is below the threshold"
     path: workflows/document/review.yaml
-  inbox-answer:
-    description: "Researches one Teams or Outlook question with read-only access to code, work items, eng.ms and Microsoft 365, then drafts a sourced reply. The draft appears as a card in your Teams self chat with an Open reply link that prefills the chat (or as an Outlook reply draft). Nothing is sent"
-    path: workflows/inbox/answer.yaml
-  inbox-monitor:
-    description: "Watches Teams 1:1 chats, @mentions and Outlook mail addressed to you with token-free scripts. A small model picks the questions worth researching, and each becomes a detached inbox-answer run that drafts a sourced reply. Progress and drafts appear as cards in your Teams self chat, edited in place; reactions overrule the gate, rate drafts or mute threads. Nothing is sent to anyone else"
-    path: workflows/inbox/monitor.yaml
-  pr-monitor:
-    description: "Monitors a GitHub repository's open pull requests and spawns detached pr-review workflows when a new non-draft PR is created (or moves from draft to ready) or a previously reviewed PR is updated and stays quiet for the debounce buffer (default 60m)."
-    path: workflows/pr-monitor/workflow.yaml
   pr-review:
     description: "Reviews open pull requests for repository fit and implementation quality in isolated worktrees. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded."
     path: workflows/pr-review/workflow.yaml
