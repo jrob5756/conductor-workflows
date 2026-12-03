@@ -731,6 +731,7 @@ agents:
 
   - name: coder
     description: Implements the approved plan on autopilot and verifies it with the repository's own build, lint and test commands
+    max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
     model: claude-opus-5.5
     context_tier: long_context
     reasoning:
@@ -1001,6 +1002,7 @@ agents:
 
   - name: review_fixer
     description: Applies the review's findings and pushes them, so the review itself never has to double as an implementer
+    max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
     model: gpt-6.1-sol
     context_tier: long_context
     reasoning:
@@ -1480,6 +1482,7 @@ agents:
 
   - name: conflict_resolver
     description: Merges the base branch into the pull request branch and resolves the conflicts, re-running the repository's own checks before pushing
+    max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
     model: gpt-6.1-sol
     context_tier: long_context
     reasoning:
