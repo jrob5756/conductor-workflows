@@ -95,14 +95,24 @@ def read_pr(nwo: str, pr: str, *, settle: bool = True) -> dict:
     return view
 
 
-def conflict_summary(repo_root: str, base: str, branch: str) -> str:
-    """Name the conflicting files without touching any working tree."""
+def conflicting_files(repo_root: str, base: str, branch: str) -> list[str] | None:
+    """Files that conflict when `branch` merges into `base`, worked out without touching any
+    working tree. Empty when it merges cleanly; None when git could not tell."""
     run(["git", "-C", repo_root, "fetch", "--quiet", "origin", base, branch])
     rc, out, _ = run([
         "git", "-C", repo_root, "merge-tree", "--write-tree", "--name-only", "--no-messages",
         f"origin/{base}", f"origin/{branch}",
     ])
-    files = [line for line in out.splitlines()[1:] if line.strip()] if rc == 1 else []
+    if rc == 0:
+        return []
+    if rc == 1:
+        return [line for line in out.splitlines()[1:] if line.strip()]
+    return None
+
+
+def conflict_summary(repo_root: str, base: str, branch: str, files: list[str] | None = None) -> str:
+    """Name the conflicting files without touching any working tree."""
+    files = conflicting_files(repo_root, base, branch) if files is None else files
     if files:
         return f"`{branch}` conflicts with `{base}` in: " + ", ".join(files)
     return f"GitHub reports `{branch}` conflicts with `{base}`; the conflicting files could not be listed locally."

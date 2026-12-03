@@ -9,10 +9,13 @@ WORKFLOW = yaml.safe_load((Path(__file__).resolve().parents[1] / "workflow.yaml"
 AGENTS = {agent["name"]: agent for agent in WORKFLOW["agents"]}
 
 
-def first_route(step, output, autopilot=False, resolver_round=None):
-    context = {"output": output, "workflow": {"input": {"autopilot": autopilot, "max_autopilot_rounds": 2}}}
+def first_route(step, output, autopilot=False, resolver_round=None, reviewed=True):
+    context = {"output": output, "workflow": {"input": {
+        "autopilot": autopilot, "max_autopilot_rounds": 2, "max_conflict_rounds": 2}}}
     if resolver_round is not None:
         context["conflict_resolver"] = {"output": {"round": resolver_round}}
+    if reviewed:
+        context["review"] = {"output": {"merge_readiness": "ready"}}
     for route in AGENTS[step]["routes"]:
         when = route.get("when")
         if when is None or Environment().from_string(when).render(**context).strip() == "True":
@@ -38,16 +41,42 @@ class MergeRoutingTests(unittest.TestCase):
         self.assertEqual(AGENTS["merge_failed"]["type"], "terminate")
         self.assertEqual(AGENTS["merge_failed"]["status"], "failed")
 
-    def test_conflicts_still_reach_the_human_or_the_bounded_resolver(self):
+    def test_conflicts_at_merge_time_are_checked_again(self):
         blocked = {"merged": False, "blocked_by_conflicts": True}
-        self.assertEqual(first_route("merge", blocked), "merge_conflicts")
-        self.assertEqual(first_route("merge", blocked, autopilot=True), "conflict_resolver")
-        self.assertEqual(first_route("merge", blocked, autopilot=True, resolver_round=2), "merge_blocked")
+        for autopilot in (False, True):
+            self.assertEqual(first_route("merge", blocked, autopilot), "conflict_check")
 
+
+class ConflictRoutingTests(unittest.TestCase):
+    def test_conflicts_are_resolved_automatically_until_the_budget_is_spent(self):
+        conflicting = {"conflicting": True}
+        for autopilot in (False, True):
+            with self.subTest(autopilot=autopilot):
+                self.assertEqual(first_route("conflict_check", conflicting, autopilot), "conflict_resolver")
+                self.assertEqual(first_route("conflict_check", conflicting, autopilot, resolver_round=1),
+                                 "conflict_resolver")
+        self.assertEqual(first_route("conflict_check", conflicting, resolver_round=2), "merge_conflicts")
+        self.assertEqual(first_route("conflict_check", conflicting, True, resolver_round=2), "merge_blocked")
+
+    def test_the_draft_pr_is_checked_before_the_review(self):
+        routes = [r["to"] for r in AGENTS["ship_draft"]["routes"]]
+        self.assertEqual(routes, ["conflict_check"])
+        self.assertEqual(first_route("conflict_check", {"conflicting": False}, reviewed=False), "review")
+        self.assertEqual(first_route("conflict_check", {"conflicting": True}, reviewed=False), "conflict_resolver")
+
+    def test_once_reviewed_a_clean_branch_goes_on_to_ci(self):
+        self.assertEqual(first_route("conflict_check", {"conflicting": False}), "ci_wait")
+        self.assertEqual(first_route("conflict_check", {"conflicting": False}, resolver_round=5), "ci_wait")
+
+    def test_every_resolution_is_checked_again_before_ci(self):
+        for resolved in (True, False):
+            self.assertEqual(first_route("conflict_resolver", {"resolved": resolved}), "conflict_check")
+        options = {o["value"]: o["route"] for o in AGENTS["merge_conflicts"]["options"]}
+        self.assertEqual(options, {"resolve": "conflict_resolver", "stop": "stopped"})
 
 
 class CiWaitRoutingTests(unittest.TestCase):
-    def test_publish_always_waits_for_ci_before_any_merge(self):
+    def test_publish_checks_for_conflicts_before_any_ci_wait_or_merge(self):
         for autopilot in (False, True):
             with self.subTest(autopilot=autopilot):
                 context = {
@@ -57,7 +86,7 @@ class CiWaitRoutingTests(unittest.TestCase):
                 routes = [r for r in AGENTS["publish"]["routes"]
                           if r.get("when") is None
                           or Environment().from_string(r["when"]).render(**context).strip() == "True"]
-                self.assertEqual(routes[0]["to"], "ci_wait")
+                self.assertEqual(routes[0]["to"], "conflict_check")
         self.assertNotIn("merge", [r["to"] for r in AGENTS["publish"]["routes"]])
 
     def test_ci_result_gates_the_merge(self):
@@ -71,9 +100,6 @@ class CiWaitRoutingTests(unittest.TestCase):
 
     def test_merge_is_pinned_to_the_ci_verified_head(self):
         self.assertEqual(AGENTS["merge"]["args"][-1], "{{ ci_wait.output.head_sha }}")
-
-    def test_resolved_conflicts_wait_for_ci_again(self):
-        self.assertEqual(first_route("conflict_resolver", {"resolved": True}), "ci_wait")
 
 
 if __name__ == "__main__":

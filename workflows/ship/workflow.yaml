@@ -24,33 +24,41 @@
 #     ↓                       build, lint and tests
 #   ship_draft                [git-workflow skill] stage, commit, push, draft PR
 #     ↓
+#   conflict_check (script) ←──────────────┐  does the branch conflict with the
+#     ↓  ↘ conflict_resolver ──────────────┤  base? resolve automatically: merge
+#     ↓      (≤ max_conflict_rounds)       │  the base in, keep both sides,
+#     ↓  ↘ merge_conflicts (budget spent) ─┘  re-verify, push, check again
+#     ↓
 #   review                    [code-review skill] review only — gather the
 #     ↓                       blocking and recommended changes, change nothing
 #   review_fixer              apply those findings, re-verify, commit and push
 #     ↓                       (skipped when the review found nothing)
 #   publish                   [git-workflow skill] mark ready for review
 #     ↓
+#   conflict_check (script)   again: the base may have moved during the review
+#     ↓
 #   ci_wait (script) ←─────┐  pr-review's CI logic: reuse, approve or re-run
 #     ↓  ↘ ci_failed_gate ─┘  once, then wait on the pinned head; failed →
 #     ↓                       re-run / merge anyway / stop (human gate)
 #   merge_gate                merge / don't merge (human gate)
 #     ↓
-#   merge (script) ────→ merge_conflicts   the branch conflicts with the base:
-#     ↓                       ↓            resolve them / stop (human gate)
-#     ↓                  conflict_resolver merge the base branch in, resolve,
-#     ↓                       ↓            re-verify, push, then wait for CI
-#     ↓                       ↓            again before merging
+#   merge (script) ───→ conflict_check   the base moved and now conflicts
+#     ↓
 #   $end                      squash the CI-verified head only, delete branch,
 #                             remove the worktree —
 #                             from the repo root, NOT the worktree it deletes.
 #                             Not merged and not conflicting → merge_failed
 #
 # Loops
-#   Three, and a human drives all of them. If CI does not pass,
-#   `ci_failed_gate` asks whether to re-run it. The coder runs once, and if it does not
-#   finish, `implementation_stalled` asks whether to run it again. If the merge
-#   is blocked by conflicts, `merge_conflicts` asks whether to resolve them and
-#   retry. Everything else is a straight line — `review_fixer` re-runs the
+#   Three. If CI does not pass, `ci_failed_gate` asks whether to re-run it. The
+#   coder runs once, and if it does not finish, `implementation_stalled` asks
+#   whether to run it again. Merge conflicts are the one loop that runs by
+#   itself: `conflict_check` runs before the review, again before CI is waited
+#   on, and whenever the merge is refused for conflicts, and each time it sends
+#   the branch to `conflict_resolver`, up to `max_conflict_rounds` rounds in
+#   total. Only when that
+#   budget is spent does `merge_conflicts` ask you. Everything else is a
+#   straight line — `review_fixer` re-runs the
 #   repository's checks after applying the findings, so an outer review loop
 #   would just re-review code that was already reconciled. Declining the merge
 #   leaves the PR open and ends the run; pick it up by hand or start a fresh
@@ -67,13 +75,13 @@
 # Autopilot
 #   `--input autopilot=true` bypasses every human gate, for a run you do not
 #   intend to sit with. The workflow then takes the obvious choice at each one:
-#   it skips the planner's questions and plan approval, retries a stalled coder
-#   up to `max_autopilot_rounds` times before shipping what exists, and
-#   resolves merge conflicts itself rather than asking.
+#   it skips the planner's questions and plan approval, and retries a stalled
+#   coder up to `max_autopilot_rounds` times before shipping what exists.
 #
-#   Because no human is left to break a cycle, both loops are bounded by
-#   `max_autopilot_rounds` under autopilot, and exhausting the conflict budget
-#   fails the run rather than merging something unverified. Autopilot merges
+#   Because no human is left to break a cycle, the coder loop is bounded by
+#   `max_autopilot_rounds` and the conflict loop by `max_conflict_rounds`, and
+#   exhausting the conflict budget fails the run rather than merging something
+#   unverified. Autopilot merges
 #   without asking, so a plan you would have corrected at the gate reaches the
 #   default branch — leave it off unless the issue is genuinely routine.
 #
@@ -146,7 +154,7 @@
 
 workflow:
   name: ship
-  description: Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a one-question-at-a-time human gate, implements unattended, opens a draft PR, reviews it and applies the findings in a separate step, then publishes and merges behind a human gate with full branch and worktree cleanup. Merge conflicts pause for a human, and `autopilot` bypasses every gate for a run you do not sit with
+  description: Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a one-question-at-a-time human gate, implements unattended, opens a draft PR, resolves merge conflicts with the base automatically before the review and again before CI, reviews it and applies the findings in a separate step, then publishes and merges behind a human gate with full branch and worktree cleanup. Conflicts that survive the automatic rounds pause for a human, and `autopilot` bypasses every gate for a run you do not sit with
   version: "1.1.0"
   entry_point: bootstrap
 
@@ -174,13 +182,19 @@ workflow:
       type: boolean
       required: false
       default: false
-      description: "Run with no human gates at all: skip the planner's questions and plan approval, retry a stalled implementation instead of asking, resolve merge conflicts instead of asking, and merge without a final confirmation. The pull request lands on the default branch with nobody having read it, so use it only for work you would have approved unseen."
+      description: "Run with no human gates at all: skip the planner's questions and plan approval, retry a stalled implementation instead of asking, fail instead of asking when merge conflicts survive every automatic resolution round, and merge without a final confirmation. The pull request lands on the default branch with nobody having read it, so use it only for work you would have approved unseen."
 
     max_autopilot_rounds:
       type: number
       required: false
       default: 2
-      description: "How many times autopilot retries by itself before giving up — re-running a coder that did not finish, and re-attempting a merge whose conflicts were not resolved. Bounds the two loops a human would otherwise break. Ignored unless `autopilot` is true."
+      description: "How many rounds the coder gets under autopilot before what exists is shipped. Bounds the loop a human would otherwise break. Ignored unless `autopilot` is true."
+
+    max_conflict_rounds:
+      type: number
+      required: false
+      default: 2
+      description: "How many times, in total, merge conflicts with the base branch are resolved automatically before the run asks you (or, under autopilot, fails). Conflicts are checked before the review, again before CI is waited on, and again if the merge is refused."
 
     ignored_checks:
       type: array
@@ -944,7 +958,7 @@ agents:
         type: array
         description: Anything the skill flagged or excluded, such as a skipped credentials file. Empty when there was nothing to report.
     routes:
-      - to: review
+      - to: conflict_check
 
   - name: review
     description: Reviews the pull request and reports what needs changing, without touching the code — a separate step applies the findings
@@ -1194,7 +1208,7 @@ agents:
       # actually resolved.
       - to: review_rejected
         when: "{{ workflow.input.autopilot and review is defined and (review.output.merge_readiness == 'do_not_merge' or (review_fixer is defined and not review_fixer.output.all_resolved)) }}"
-      - to: ci_wait
+      - to: conflict_check
 
   - name: review_rejected
     type: terminate
@@ -1213,6 +1227,47 @@ agents:
       {{ review_fixer.output.unresolved | join('; ') }}
       {%- endif %}. The pull request is left open for a human to finish
       {%- if publish is defined %} — {{ publish.output.pr_url }}{% endif %}.
+
+  - name: conflict_check
+    description: Checks whether the pull request branch conflicts with the base, before the review (so it reviews the code that will merge) and again after publishing (the base may have moved during the review), so conflicts are resolved before CI is waited on rather than discovered at merge time
+    # A script, not an agent: GitHub's mergeable state plus a local `git
+    # merge-tree` of the two remote branches answer the question without
+    # judgement. It runs twice: right after the draft PR opens, so the review
+    # and its fixes see the code as it will merge, and again after publishing,
+    # because the base can move while the review runs (GitHub does not run
+    # pull-request CI on a branch that cannot merge, so ci_wait would time out
+    # on it). A merge refused for conflicts comes back here too. Every path into
+    # the resolver passes through this step, so the resolver and the gates
+    # always see a conflict summary from it rather than a stale one.
+    type: script
+    command: python3
+    timeout: 300
+    input:
+      - bootstrap.output.name_with_owner
+      - bootstrap.output.repo_root
+      - bootstrap.output.default_branch
+      - ship_draft.output.pr_number
+      - worktree_verify.output.branch
+    args:
+      - "{{ workflow.dir }}/scripts/check_conflicts.py"
+      - "{{ bootstrap.output.name_with_owner }}"
+      - "{{ ship_draft.output.pr_number }}"
+      - "{{ worktree_verify.output.branch }}"
+      - "{{ bootstrap.output.repo_root }}"
+      - "{{ bootstrap.output.default_branch }}"
+    routes:
+      # Resolution is automatic in every mode, bounded by max_conflict_rounds.
+      # Once the budget is spent a human decides, or autopilot fails the run.
+      - to: conflict_resolver
+        when: "{{ output.conflicting and (conflict_resolver is not defined or conflict_resolver.output.round < workflow.input.max_conflict_rounds) }}"
+      - to: merge_conflicts
+        when: "{{ output.conflicting and not workflow.input.autopilot }}"
+      - to: merge_blocked
+        when: "{{ output.conflicting }}"
+      # Clean: the first check hands over to the review; later ones to CI.
+      - to: review
+        when: "{{ review is not defined }}"
+      - to: ci_wait
 
   - name: ci_wait
     description: Waits for CI on the pull request's current head the way pr-review does, and pins the commit that may be merged
@@ -1312,7 +1367,7 @@ agents:
       > **The PR is still a draft.**
       {% endif %}
 
-      **Mergeable:** {{ publish.output.mergeable }}
+      **Mergeable:** {{ conflict_check.output.mergeable }} (checked before CI)
       **CI:** passed on `{{ ci_wait.output.head_sha }}`. {{ ci_wait.output.summary }}
 
       ---
@@ -1406,14 +1461,10 @@ agents:
     routes:
       - to: merge_failed
         when: "{{ not output.merged and not output.blocked_by_conflicts }}"
-      - to: merge_conflicts
-        when: "{{ output.blocked_by_conflicts and not workflow.input.autopilot }}"
-      # Autopilot resolves conflicts itself, bounded by the same round counter
-      # that bounds the coder — without it, a resolver that keeps reporting
-      # success would loop against a merge that keeps failing.
-      - to: conflict_resolver
-        when: "{{ output.blocked_by_conflicts and (conflict_resolver is not defined or conflict_resolver.output.round < workflow.input.max_autopilot_rounds) }}"
-      - to: merge_blocked
+      # The base moved while CI ran or the gate waited. conflict_check decides
+      # whether another automatic round is left, so a resolver that keeps
+      # reporting success cannot loop against a merge that keeps failing.
+      - to: conflict_check
         when: "{{ output.blocked_by_conflicts }}"
       - to: $end
 
@@ -1430,7 +1481,7 @@ agents:
 
   - name: merge_conflicts
     type: human_gate
-    description: Reached when the branch conflicts with the base, so the human decides whether to have the conflicts resolved and the merge retried, or to stop and deal with the pull request by hand
+    description: Reached when conflicts with the base survive every automatic resolution round, so the human decides whether to try again or to stop and deal with the pull request by hand
     prompt: |
       ## Merge blocked by conflicts — issue #{{ issue_resolver.output.issue_number }}
 
@@ -1438,19 +1489,21 @@ agents:
 
       {{ ship_draft.output.pr_url }}
 
-      `{{ worktree_verify.output.branch }}` conflicts with
-      `{{ bootstrap.output.default_branch }}`, so nothing was merged.
+      `{{ worktree_verify.output.branch }}` still conflicts with
+      `{{ bootstrap.output.default_branch }}` after
+      {{ workflow.input.max_conflict_rounds }} automatic resolution round(s), so
+      the run cannot go on to {% if review is defined %}CI and the merge{% else %}the review{% endif %}.
 
-      {% if merge.output.conflict_summary %}
+      {% if conflict_check.output.conflict_summary %}
       **Conflicts:**
 
-      {{ merge.output.conflict_summary }}
+      {{ conflict_check.output.conflict_summary }}
       {% endif %}
       {% if conflict_resolver is defined %}
 
       ---
 
-      A resolution was already attempted (round {{ conflict_resolver.output.round }}):
+      The last resolution attempt (round {{ conflict_resolver.output.round }}) reported:
 
       {{ conflict_resolver.output.summary }}
 
@@ -1466,14 +1519,14 @@ agents:
 
       Resolving merges `{{ bootstrap.output.default_branch }}` into the branch
       in the worktree at `{{ worktree_verify.output.worktree_path }}`, keeps
-      both sides' intent, re-runs the repository's checks, pushes, and comes
-      back here to merge. It does not force-push and it does not rewrite the
+      both sides' intent, re-runs the repository's checks, pushes, and checks
+      for conflicts again before carrying on. It does not force-push and it does not rewrite the
       pull request's history.
 
       Stopping leaves the pull request open with the conflicts intact, and
       leaves the worktree and branch in place for you to finish by hand.
     options:
-      - label: Resolve the conflicts & retry the merge
+      - label: Try resolving the conflicts again
         value: resolve
         route: conflict_resolver
       - label: Stop here (leave the PR open)
@@ -1496,7 +1549,7 @@ agents:
       - issue_resolver.output.issue_number
       - issue_resolver.output.issue_title
       - ship_draft.output.pr_number
-      - merge.output.conflict_summary
+      - conflict_check.output.conflict_summary
       - bootstrap.output.default_branch
       - worktree_verify.output.worktree_path
       - worktree_verify.output.branch
@@ -1519,14 +1572,14 @@ agents:
       implement anything new, do not refactor what you touch, and do not
       "improve" either side while you are in there.
     prompt: |
-      The merge of PR #{{ ship_draft.output.pr_number }} was blocked: branch
+      PR #{{ ship_draft.output.pr_number }} cannot merge: branch
       `{{ worktree_verify.output.branch }}` conflicts with
       `{{ bootstrap.output.default_branch }}`.
 
-      {% if merge.output.conflict_summary %}
+      {% if conflict_check.output.conflict_summary %}
       **Reported conflicts:**
 
-      {{ merge.output.conflict_summary }}
+      {{ conflict_check.output.conflict_summary }}
       {% endif %}
 
       {% if conflict_resolver is defined and conflict_resolver.output %}
@@ -1543,8 +1596,8 @@ agents:
       {% endfor %}
       {% endif %}
 
-      The merge still failed, so something you concluded last time was wrong.
-      Re-read the actual conflict state rather than trusting that summary.
+      The branch still conflicts, so something you concluded last time was
+      wrong. Re-read the actual conflict state rather than trusting that summary.
       {% endif %}
 
       ## What to do
@@ -1624,19 +1677,16 @@ agents:
         type: boolean
         description: True when the merge commit was pushed to the pull request branch
     routes:
-      # The resolution pushed a merge commit, so CI is waited on again before
-      # anything is merged.
-      - to: ci_wait
-        when: "{{ output.resolved }}"
-      - to: merge_conflicts
-        when: "{{ not workflow.input.autopilot }}"
-      - to: merge_blocked
+      # Whatever the resolver reports, the branch is checked again: still
+      # conflicting means another round (or the gate once the budget is spent),
+      # clean means CI is waited on for the pushed merge commit before any merge.
+      - to: conflict_check
 
   - name: merge_blocked
     type: terminate
     status: failed
     input:
-      - merge.output.conflict_summary?
+      - conflict_check.output.conflict_summary?
       - conflict_resolver.output?
       - ship_draft.output.pr_url?
     reason: >-
@@ -1644,7 +1694,7 @@ agents:
       resolved automatically
       {%- if conflict_resolver is defined %} after {{ conflict_resolver.output.round }} attempt(s):
       {{ conflict_resolver.output.unresolved | join('; ') if (conflict_resolver.output.unresolved | length) > 0 else conflict_resolver.output.summary }}
-      {%- else %}: {{ merge.output.conflict_summary }}
+      {%- else %}: {{ conflict_check.output.conflict_summary }}
       {%- endif %}. The pull request is left open with its worktree and branch
       intact{% if ship_draft is defined %} — {{ ship_draft.output.pr_url }}{% endif %}.
 

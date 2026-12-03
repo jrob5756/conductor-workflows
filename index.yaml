@@ -18,5 +18,5 @@ workflows:
     description: "Implement a feature based on an implementation plan document in an isolated git worktree (reused across reruns of the same plan), with epic-level and plan-level review and optional human questions from the coder, fixers, and reviewers"
     path: workflows/sdd/implement.yaml
   ship:
-    description: "Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a human question gate, implements unattended, opens a draft PR, reviews it and applies the findings in a separate step, then publishes and merges behind a human gate with full branch and worktree cleanup. Merge conflicts pause for a human, and `autopilot` bypasses every gate"
+    description: "Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a human question gate, implements unattended, opens a draft PR, resolves merge conflicts with the base automatically before the review and again before CI, reviews it and applies the findings in a separate step, then publishes and merges behind a human gate with full branch and worktree cleanup. Conflicts that survive the automatic rounds pause for a human, and `autopilot` bypasses every gate"
     path: workflows/ship/workflow.yaml
