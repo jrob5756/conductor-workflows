@@ -1,19 +1,7 @@
 workflows:
-  log-service-audit:
-    description: "Find and reproduce LogService bugs, dead code, and stability defects on a disposable local cluster; independently verify evidence and file nonduplicate needs triage issues."
-    path: workflows/log-service-audit/workflow.yaml
-  # document-create:
-  #   description: "Create a new markdown document grounded in the codebase, with a structure inferred from the stated purpose, reviewed by the document-review sub-workflow for technical accuracy and readability"
-  #   path: workflows/document/create.yaml
   document-review:
     description: "Review-only workflow that scores a markdown document on technical accuracy and readability, short-circuiting if the technical score is below the threshold"
     path: workflows/document/review.yaml
-  # document-update:
-  #   description: "Update an existing markdown document according to a stated purpose, with technical and readability review cycles via the document-review sub-workflow"
-  #   path: workflows/document/update.yaml
-  # fusion:
-  #   description: "Multi-model deliberation modelled on OpenRouter's Fusion Router: a panel of models from different labs answers the question independently in parallel, an analyst compares (never merges) their answers into consensus, contradictions, coverage gaps, unique insights and blind spots, and a synthesiser writes the final answer. Includes a cheap gate so trivial questions skip the panel, and an optional targeted blind-spot round."
-  #   path: workflows/fusion/workflow.yaml
   pr-monitor:
     description: "Monitors a GitHub repository's open pull requests and spawns detached pr-review workflows when a new non-draft PR is created (or moves from draft to ready) or a previously reviewed PR is updated and stays quiet for the debounce buffer (default 60m)."
     path: workflows/pr-monitor/workflow.yaml
