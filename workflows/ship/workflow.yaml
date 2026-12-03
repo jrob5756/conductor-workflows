@@ -38,8 +38,9 @@
 #   conflict_check (script)   again: the base may have moved during the review
 #     ↓
 #   ci_wait (script) ←─────┐  pr-review's CI logic: reuse, approve or re-run
-#     ↓  ↘ ci_failed_gate ─┘  once, then wait on the pinned head; failed →
-#     ↓                       re-run / merge anyway / stop (human gate)
+#     ↓  ↘ ci_failed_gate ─┤  once, then wait on the pinned head; failed →
+#     ↓      ↘ ci_fixer ───┘  fix / re-run / merge anyway / stop (human gate);
+#     ↓                       a pushed fix goes back through conflict_check
 #   merge_gate                merge / don't merge (human gate)
 #     ↓
 #   merge (script) ───→ conflict_check   the base moved and now conflicts
@@ -50,7 +51,11 @@
 #                             Not merged and not conflicting → merge_failed
 #
 # Loops
-#   Three. If CI does not pass, `ci_failed_gate` asks whether to re-run it. The
+#   Three. If CI does not pass, `ci_failed_gate` asks whether to fix it or
+#   re-run it. Fixing sends the failures to `ci_fixer`, which pushes a fix
+#   that goes back through `conflict_check` to a fresh CI wait on the new
+#   head; if it pushes nothing (a flaky, infrastructure or base-branch
+#   failure), the gate asks again with its diagnosis. The
 #   coder runs once, and if it does not finish, `implementation_stalled` asks
 #   whether to run it again. Merge conflicts are the one loop that runs by
 #   itself: `conflict_check` runs before the review, again before CI is waited
@@ -116,8 +121,9 @@
 #     planner                          ms-internal@jason-tools ms-internal agent (Learn, EngHub)
 #     coder                                 dev@jason-tools    code-comments
 #     review                                prs@jason-tools    code-review
-#     review_fixer, conflict_resolver       git@jason-tools    git-workflow, gh-cli
-#     review_fixer                          dev@jason-tools    code-comments
+#     review_fixer, conflict_resolver,      git@jason-tools    git-workflow, gh-cli
+#       ci_fixer
+#     review_fixer, ci_fixer                dev@jason-tools    code-comments
 #
 #   Entries are `plugin@marketplace`, so they resolve against the installed
 #   `jason-tools` marketplace. To run this against a different marketplace,
@@ -1311,7 +1317,7 @@ agents:
 
   - name: ci_failed_gate
     type: human_gate
-    description: Reached when CI failed, timed out or could not be verified, so the human decides whether to re-run it, merge anyway or stop
+    description: Reached when CI failed, timed out or could not be verified, so the human decides whether to fix it, re-run it, merge anyway or stop
     prompt: |
       ## CI did not pass — issue #{{ issue_resolver.output.issue_number }}
 
@@ -1333,13 +1339,39 @@ agents:
       **CI start:** {{ ci_wait.output.start_summary }}
       {% endif %}
 
+      {% if ci_fixer is defined %}
       ---
 
-      Re-running retries the failed runs once more and waits again (up to 30
-      minutes). Merging anyway squash-merges exactly the commit above, even
-      though its checks did not pass. Stopping leaves the pull request open
-      with its worktree and branch intact.
+      The last fix attempt (round {{ ci_fixer.output.round }}) {% if ci_fixer.output.pushed %}pushed a change{% else %}**pushed nothing**{% endif %}.
+
+      **Diagnosis:** {{ ci_fixer.output.diagnosis }}
+
+      {{ ci_fixer.output.summary }}
+
+      {% if (ci_fixer.output.unresolved | length) > 0 %}
+      **Not fixed:**
+      {% for item in ci_fixer.output.unresolved %}
+      - {{ item }}
+      {% endfor %}
+      {% endif %}
+      {% endif %}
+
+      ---
+
+      Fixing reads the failed jobs' logs, reproduces the failure in the
+      worktree at `{{ worktree_verify.output.worktree_path }}`, makes the
+      smallest change that fixes it, re-runs the repository's checks and
+      pushes, then waits for CI on the new commit. It never skips or disables
+      a check to get a pass, and it pushes nothing for a failure it judges to
+      be flaky or unrelated to the branch. Re-running retries the failed runs
+      once more and waits again (up to 30 minutes). Merging anyway
+      squash-merges exactly the commit above, even though its checks did not
+      pass. Stopping leaves the pull request open with its worktree and branch
+      intact.
     options:
+      - label: Fix the failures, push, and wait for CI again
+        value: fix
+        route: ci_fixer
       - label: Re-run failed CI and wait again
         value: retry
         route: ci_wait
@@ -1349,6 +1381,169 @@ agents:
       - label: Don't merge (leave the PR open)
         value: stop
         route: stopped
+
+  - name: ci_fixer
+    description: Diagnoses the CI failures on the pull request's head from the failed jobs' logs, fixes the ones the branch caused, re-runs the repository's own checks and pushes, so CI is waited on again for the new commit
+    max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
+    model: gpt-6.1-sol
+    context_tier: long_context
+    reasoning:
+      effort: high
+    plugins:
+      - git@jason-tools       # git-workflow, gh-cli
+      - dev@jason-tools       # code-comments
+    working_dir: "{{ worktree_verify.output.worktree_path }}"
+    input:
+      - ci_wait.output
+      - planner.output.plan
+      - planner.output.verification_commands
+      - issue_resolver.output.issue_number
+      - bootstrap.output.name_with_owner
+      - bootstrap.output.default_branch
+      - ship_draft.output.pr_number
+      - worktree_verify.output.worktree_path
+      - worktree_verify.output.branch
+      - ci_fixer.output?
+    system_prompt: |
+      You fix CI failures on a pull request that is otherwise ready to merge.
+      You work only inside the worktree you are given.
+
+      A green check is the goal only when it is honest. Never skip, disable,
+      mark as expected-to-fail, loosen or delete a test, lint rule, type check
+      or CI job to make it pass, and never edit CI configuration to stop it
+      running something. A change like that merges the defect CI caught.
+
+      Diagnose before you change anything. Read the failed jobs' logs, find the
+      first real error, and reproduce it locally. A failure has one of three
+      causes: this branch broke something, the check is flaky or the runner had
+      an infrastructure problem, or the base branch fails the same way without
+      this branch. Only the first is yours to fix. For the other two, change
+      nothing and say what you found, so the human can re-run CI or merge.
+
+      Every line you change must trace to a failure you diagnosed. Do not
+      refactor, harden or tidy anything else while you are in there.
+    prompt: |
+      CI did not pass on PR #{{ ship_draft.output.pr_number }}
+      (`{{ bootstrap.output.name_with_owner }}`, branch
+      `{{ worktree_verify.output.branch }}`, head
+      `{{ ci_wait.output.head_sha or 'unknown' }}`). Fix it in the worktree at
+      `{{ worktree_verify.output.worktree_path }}`.
+
+      {% if ci_wait.output.error %}
+      **CI could not be verified:** {{ ci_wait.output.error }}
+      {% endif %}
+
+      **What the CI wait reported:** {{ ci_wait.output.summary }}
+
+      {% for item in ci_wait.output.findings %}
+      - **{{ item.title }}:** {{ item.body }}
+      {% endfor %}
+
+      {% if ci_fixer is defined and ci_fixer.output %}
+      ## This is attempt {{ ci_fixer.output.round + 1 }}
+
+      Your last attempt diagnosed: {{ ci_fixer.output.diagnosis }}
+
+      and reported: {{ ci_fixer.output.summary }}
+
+      CI still did not pass, so something you concluded last time was wrong
+      or incomplete. Diagnose the current failure from its own logs rather
+      than trusting that summary.
+      {% endif %}
+
+      ## How to work
+
+      1. **Find the failing jobs and read their logs.** Use the `gh-cli` skill:
+
+         ```
+         gh pr checks {{ ship_draft.output.pr_number }} -R {{ bootstrap.output.name_with_owner }}
+         gh run list -R {{ bootstrap.output.name_with_owner }} --commit {{ ci_wait.output.head_sha or '<head sha>' }}
+         gh run view <run-id> -R {{ bootstrap.output.name_with_owner }} --log-failed
+         ```
+
+         For a check that is not a GitHub Actions run, follow its details URL
+         from `gh pr checks`. Look at the first real error in each failed job,
+         not the cascade after it. If CI timed out or never started rather than
+         failing, say so: that is not something a code change fixes.
+
+      2. **Reproduce it locally** with the same command the job ran, on the
+         branch as it is pushed:
+
+         ```
+         git status --short
+         git fetch origin {{ worktree_verify.output.branch }} {{ bootstrap.output.default_branch }}
+         ```
+
+         If it does not reproduce, check whether CI's environment differs (OS,
+         runtime version, a matrix entry, an optional dependency). If the same
+         job fails on `{{ bootstrap.output.default_branch }}` without this
+         branch, or the log shows a runner or network problem, or the failure
+         is intermittent, the cause is not this branch: push nothing.
+
+      3. **Fix what the branch caused, smallest correct change each.** The plan
+         this branch implements, for reference on what it was trying to do:
+
+         {{ planner.output.plan }}
+
+      4. **Re-run the repository's own checks**, plus the exact command of
+         every job that failed:
+         {% if planner.output.verification_commands | length > 0 %}
+         {% for cmd in planner.output.verification_commands %}
+         - `{{ cmd }}`
+         {% endfor %}
+         {% else %}
+         Find them in the package manifest, the CI workflows, or the
+         contributor guide, and run them.
+         {% endif %}
+
+      5. **Commit and push** to the existing branch. Use the `git-workflow`
+         skill's `acp` — stage, commit, push. Never force-push and never
+         rebase: the pull request is open, and rewriting its history detaches
+         the review comments on it.
+
+      ## Reporting
+
+      Set `fixed: true` only when every failure this branch caused is fixed,
+      the checks you re-ran pass, and the fix is pushed. Set `pushed: true`
+      only when a commit actually reached the remote branch. A failure that is
+      flaky, infrastructure, or shared with the base branch is not a failure of
+      yours to fix: leave `fixed` false, push nothing for it, and explain it in
+      `diagnosis` and `unresolved` so the human can choose to re-run or merge.
+
+      Set `round` to {% if ci_fixer is defined and ci_fixer.output %}{{ ci_fixer.output.round + 1 }}{% else %}1{% endif %}.
+    output:
+      fixed:
+        type: boolean
+        description: True only when every failure the branch caused was fixed, the re-run checks passed, and the fix was pushed
+      pushed:
+        type: boolean
+        description: True when a fix commit was pushed to the pull request branch
+      round:
+        type: number
+        description: Which fix attempt this was, starting at 1
+      diagnosis:
+        type: string
+        description: Each failing job and its root cause — caused by the branch, flaky or infrastructure, or shared with the base branch — with the evidence
+      summary:
+        type: string
+        description: What was changed to fix the failures, or why nothing was
+      files_changed:
+        type: array
+        description: Paths of files modified by the fix, relative to the worktree root
+      verification:
+        type: string
+        description: Which commands were run after the fix and what they reported
+      unresolved:
+        type: array
+        description: Failures not fixed, each with the reason. Empty when fixed is true.
+    routes:
+      # A pushed fix moves the head, so conflicts are checked again (the base
+      # may have moved too) and CI is waited on for the new commit before any
+      # merge. With nothing pushed, waiting again would re-judge the same head,
+      # so the gate shows the diagnosis and the human decides.
+      - to: conflict_check
+        when: "{{ output.pushed }}"
+      - to: ci_failed_gate
 
   - name: merge_gate
     type: human_gate
@@ -1743,6 +1938,8 @@ output:
   unresolved_findings: "{{ review_fixer.output.unresolved if review_fixer is defined else [] }}"
   ci_passed: "{{ ci_wait.output.passed if ci_wait is defined else false }}"
   ci_summary: "{{ ci_wait.output.summary if ci_wait is defined else '' }}"
+  ci_fix_rounds: "{{ ci_fixer.output.round if ci_fixer is defined else 0 }}"
+  ci_fix_summary: "{{ ci_fixer.output.summary if ci_fixer is defined else '' }}"
   merged: "{{ merge.output.merged if merge is defined else false }}"
   merge_commit: "{{ merge.output.merge_commit if merge is defined else '' }}"
   merge_blocked_by_conflicts: "{{ merge.output.blocked_by_conflicts if merge is defined else false }}"

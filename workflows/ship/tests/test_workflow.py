@@ -96,7 +96,14 @@ class CiWaitRoutingTests(unittest.TestCase):
         self.assertEqual(first_route("ci_wait", {"passed": False}, autopilot=True), "ci_failed")
         self.assertEqual(AGENTS["ci_failed"]["status"], "failed")
         options = {o["value"]: o["route"] for o in AGENTS["ci_failed_gate"]["options"]}
-        self.assertEqual(options, {"retry": "ci_wait", "merge": "merge", "stop": "stopped"})
+        self.assertEqual(options, {"fix": "ci_fixer", "retry": "ci_wait", "merge": "merge", "stop": "stopped"})
+
+    def test_a_pushed_ci_fix_is_checked_for_conflicts_then_waited_on_again(self):
+        self.assertEqual(first_route("ci_fixer", {"pushed": True}), "conflict_check")
+        self.assertEqual(first_route("conflict_check", {"conflicting": False}), "ci_wait")
+
+    def test_a_ci_fix_that_pushed_nothing_returns_to_the_gate(self):
+        self.assertEqual(first_route("ci_fixer", {"pushed": False}), "ci_failed_gate")
 
     def test_merge_is_pinned_to_the_ci_verified_head(self):
         self.assertEqual(AGENTS["merge"]["args"][-1], "{{ ci_wait.output.head_sha }}")
