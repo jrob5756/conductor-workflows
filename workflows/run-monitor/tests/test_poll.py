@@ -205,3 +205,29 @@ class IssueRunTests(unittest.TestCase):
         self.assertEqual((saved["signatures"]["fp1"]["status"], saved["signatures"]["fp1"]["run_id"]), ("analyzing", "0a1b2c3d"))
         self.assertEqual(saved["queue"], ["fp2"])
         self.assertEqual((result["open_issues"], result["queued"]), (1, 1))
+
+
+class ScheduleWaitTests(unittest.TestCase):
+    def test_wakes_without_scanning_when_the_next_scheduled_poll_is_days_away(self):
+        from datetime import datetime
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state = empty_state()
+            state.update(last_poll_at=poll.to_iso(poll.utc_now()), last_poll_session_id="s1")
+            poll.save_state(state_path, state)
+            # Midnight three weekdays from now is always more than a day away.
+            weekday = ((datetime.now().weekday() + 1) % 7 + 3) % 7
+            cfg = {"session_id": "s1", "state_file": str(state_path), "schedule": f"0 0 * * {weekday}"}
+            out = io.StringIO()
+            with mock.patch("sys.stdin", io.StringIO(json.dumps(cfg))), \
+                    mock.patch.object(poll.time, "sleep") as sleep, \
+                    mock.patch.object(poll, "scan", side_effect=AssertionError("scanned")), \
+                    contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                poll.main()
+        sleep.assert_called_once_with(86400.0)
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["should_stop"] or result["dispatch_ready"])

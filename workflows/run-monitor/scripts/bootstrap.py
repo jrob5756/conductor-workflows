@@ -13,13 +13,13 @@ import time
 import uuid
 
 from common import (
-    MAX_WAIT_SECONDS,
     default_log_dir,
     default_state_path,
     emit,
     parse_duration_seconds,
     read_stdin_json,
 )
+from schedule import parse_schedule
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 
@@ -113,8 +113,7 @@ def main(argv: list[str]) -> None:
     try:
         workflow_dir = argv[0] if argv else ""
         cfg = read_stdin_json()
-        poll_interval = parse_duration_seconds(cfg.get("poll_interval", "5m"), allow_zero=False,
-                                               max_seconds=MAX_WAIT_SECONDS)
+        schedule = parse_schedule(cfg.get("schedule") or "*/15 7-22 * * *")
         stall_after = parse_duration_seconds(cfg.get("stall_after", "45m"))
         loop_threshold = non_negative(cfg.get("loop_threshold", 8), "loop_threshold")
         cost_factor = non_negative(cfg.get("cost_outlier_factor", 3), "cost_outlier_factor", integer=False)
@@ -178,7 +177,7 @@ def main(argv: list[str]) -> None:
             "public_workflows": public,
             "engine_repo": repos["engine_repo"],
             "workflows_repo": repos["workflows_repo"],
-            "poll_interval_seconds": poll_interval,
+            "schedule": schedule.text,
             "stall_after_seconds": stall_after,
             "loop_threshold": loop_threshold,
             "cost_outlier_factor": cost_factor,

@@ -105,6 +105,11 @@ model or a gate, so it keeps watching while a draft waits for you.
   running (one that keeps `~/.conductor/supervisor-monitor/state.json` fresh
   and lists the workflows it watches there), bugs in those workflows are closed
   as handed off instead of filed. Engine bugs are still filed.
+- **Schedule**: `schedule` takes a duration (`10m`, polled that long after the
+  previous scan) or cron expressions in local time, several joined with `;`.
+  The default `*/15 7-22 * * *` scans every 15 minutes from 07:00 to 22:59 and
+  sleeps overnight. A scheduled time missed while the monitor was down is
+  scanned as soon as it restarts.
 - **Startup baseline & state**: the first run baselines existing runs, so only
   runs that finish later are analyzed (`catch_up=true` analyzes them too).
   State persists at `~/.conductor/run-monitor/state.json` (override with
@@ -114,7 +119,7 @@ model or a gate, so it keeps watching while a draft waits for you.
 
 ```bash
 conductor run run-monitor@public --web-bg
-conductor run run-monitor@public --web-bg --input poll_interval=10m --input stall_after=1h
+conductor run run-monitor@public --web-bg --input schedule='*/10 8-18 * * 1-5' --input stall_after=1h
 conductor run run-monitor@public --input dry_run=true
 ```
 

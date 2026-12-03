@@ -9,7 +9,7 @@
 #
 #   bootstrap (script)        validate inputs, check gh, find the installed
 #     ↓                       engine and this registry's public workflows
-#   poll (script) ←─────────┐ wait out poll_interval, scan event logs:
+#   poll (script) ←─────────┐ wait for the next scheduled poll, scan event logs:
 #     │                     │   finished runs: failed steps, MCP failures,
 #     │                     │   schema repairs, possible loops, tool loops,
 #     │                     │   cost outliers, engine tracebacks
@@ -69,15 +69,17 @@
 #   and per-step cost
 #   baselines. Case files (the redacted bundle; the removed values, deleted
 #   once the case closes) sit beside it under cases/, readable only by you.
-#   poll waits for the interval itself, so each idle cycle is one iteration
-#   (~41h at 5m) before Conductor's iteration gate lets you extend the run.
+#   poll waits for the next scheduled time itself, so each idle cycle is one
+#   iteration (~5 days at the default schedule) before Conductor's iteration
+#   gate lets you extend the run. Overnight it sleeps in one step (waking once
+#   a day without polling if the next scheduled time is further away).
 #   Restarting resumes from the saved state; run-issue runs carry on
 #   independently and close their cases in the same state file.
 #
 # Usage:
 #
 #     conductor run run-monitor --web-bg
-#     conductor run workflows/run-monitor/workflow.yaml --input poll_interval=10m
+#     conductor run workflows/run-monitor/workflow.yaml --input schedule=10m
 #     conductor run workflows/run-monitor/workflow.yaml --input dry_run=true
 #
 #   The first run baselines existing runs, so only runs that finish from then
@@ -94,11 +96,11 @@ workflow:
     provider: copilot
 
   input:
-    poll_interval:
+    schedule:
       type: string
       required: false
-      default: "5m"
-      description: How often to scan Conductor runs (e.g. "2m", "5m", max "24h").
+      default: "*/15 7-22 * * *"
+      description: When to scan Conductor runs. A duration ("10m", at most "24h") scans that long after the previous scan; cron expressions in local time ("*/15 7-22 * * *"), several joined with ";", scan at those times and sleep in between.
     stall_after:
       type: string
       required: false
@@ -203,7 +205,7 @@ agents:
     command: python3
     timeout: 180
     input:
-      - workflow.input.poll_interval
+      - workflow.input.schedule
       - workflow.input.stall_after
       - workflow.input.loop_threshold
       - workflow.input.cost_outlier_factor
@@ -224,7 +226,7 @@ agents:
       - "{{ workflow.dir }}"
     stdin: |
       {{ {
-        "poll_interval": workflow.input.poll_interval,
+        "schedule": workflow.input.schedule,
         "stall_after": workflow.input.stall_after,
         "loop_threshold": workflow.input.loop_threshold,
         "cost_outlier_factor": workflow.input.cost_outlier_factor,
@@ -254,10 +256,10 @@ agents:
     reason: "{{ bootstrap.output.error }}"
 
   - name: poll
-    description: Waits out poll_interval, scans Conductor event logs for problems, and queues each new fingerprint
+    description: Waits for the next scheduled poll, scans Conductor event logs for problems, and queues each new fingerprint
     type: script
     command: python3
-    # Covers the in-script wait (poll_interval, at most 24h) plus the scan.
+    # Covers the in-script wait (at most 24h) plus the scan.
     timeout: 87000
     input:
       - bootstrap.output
@@ -271,7 +273,7 @@ agents:
         "log_dir": bootstrap.output.log_dir,
         "state_file": bootstrap.output.state_file,
         "engine_dir": bootstrap.output.engine_dir,
-        "poll_interval_seconds": bootstrap.output.poll_interval_seconds,
+        "schedule": bootstrap.output.schedule,
         "stall_after_seconds": bootstrap.output.stall_after_seconds,
         "loop_threshold": bootstrap.output.loop_threshold,
         "cost_outlier_factor": bootstrap.output.cost_outlier_factor,

@@ -27,6 +27,7 @@ from common import (
     to_iso,
     utc_now,
 )
+from schedule import parse_schedule
 from detect import (
     RunLog,
     detect_crash,
@@ -62,16 +63,6 @@ def registered_runs() -> dict[str, int]:
         if isinstance(data, dict) and isinstance(data.get("event_log_path"), str):
             found[os.path.realpath(data["event_log_path"])] = data.get("pid")
     return found
-
-
-def poll_delay_seconds(state: dict, session_id: str, interval: int, now) -> float:
-    """Seconds left in the interval since this session's previous poll; the first poll never waits."""
-    if interval <= 0 or not session_id or state.get("last_poll_session_id") != session_id:
-        return 0.0
-    last = parse_iso(state.get("last_poll_at"))
-    if last is None:
-        return 0.0
-    return max(0.0, min(float(interval), interval - (now - last).total_seconds()))
 
 
 def record_occurrence(state: dict, occ: dict, now_iso: str, *, queue: bool) -> tuple[str, bool]:
@@ -217,9 +208,14 @@ def main() -> None:
               "session_polls": state["session_polls"], "consecutive_errors": 0,
               "summary": f"Stopped after {state['session_polls']} poll(s)."})
 
-    delay = poll_delay_seconds(state, session_id, int(cfg.get("poll_interval_seconds") or 0), utc_now())
+    schedule = parse_schedule(cfg.get("schedule") or "*/15 7-22 * * *")
+    delay, due = schedule.wait(parse_iso(state.get("last_poll_at")), utc_now(), same_session=not new_session)
     if delay > 0:
         time.sleep(delay)
+    if not due:
+        emit({"ok": True, "should_stop": False, "queued": len(state["queue"]), "new_findings": [],
+              "session_polls": state["session_polls"], "dispatch_ready": False, "consecutive_errors": 0,
+              "summary": "No scheduled poll in the last 24 hours; waiting for the next one."})
 
     try:
         with state_lock(state_path):
