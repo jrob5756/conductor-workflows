@@ -10,6 +10,7 @@ registry as skills.
 | `ship` | The `ship` workflow: takes an existing GitHub issue to a merged pull request |
 | `pr-monitor` | The `pr-monitor` workflow: watches a repository's open PRs and spawns detached `pr-review` runs for new PRs and debounced updates to reviewed PRs |
 | `pr-review` | The `pr-review` workflow on an existing pull request |
+| `inbox-monitor` | The `inbox-monitor` workflow: watches Teams and Outlook, researches the questions worth answering, and posts drafted replies as cards in your Teams self chat |
 | `run-monitor` | The `run-monitor` workflow: watches your local Conductor runs and drafts privacy-safe issues for the bugs it finds, each approved by you before filing |
 | `sdd-design` | The `sdd-design` workflow: a reviewed solution design document |
 | `sdd-plan` | The `sdd-plan` workflow: design plus implementation plan, or the plan only from an existing design |
@@ -40,6 +41,7 @@ drift apart.
 /workflows:pr-monitor every 5m buffer 60m
 /workflows:pr-review owner/repo#45 no merge
 /workflows:run-monitor every 10m
+/workflows:inbox-monitor no mail
 /workflows:sdd-design Add OAuth2 login output docs/auth.design.md
 /workflows:sdd-plan Add OAuth2 login design docs/auth.design.md
 /workflows:sdd-implement docs/auth.plan.md

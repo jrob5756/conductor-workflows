@@ -5,15 +5,15 @@
   },
   "metadata": {
     "description": "Plugin marketplace for the conductor-workflows registry — skills that invoke Conductor multi-agent workflows",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "pluginRoot": "./plugins"
   },
   "plugins": [
     {
       "name": "workflows",
       "source": "./workflows",
-      "description": "Invoke Conductor workflows from this registry as manually-run skills: ship, pr-monitor, pr-review, run-monitor, sdd-design, sdd-plan, sdd-implement, and monitor, which watches a run and auto-recovers it from failures. Includes the Conductor MCP server.",
-      "version": "0.4.0",
+      "description": "Invoke Conductor workflows from this registry as manually-run skills: ship, pr-monitor, pr-review, run-monitor, inbox-monitor, sdd-design, sdd-plan, sdd-implement, and monitor, which watches a run and auto-recovers it from failures. Includes the Conductor MCP server.",
+      "version": "0.5.0",
       "author": {
         "name": "jrob5756"
       },
@@ -30,6 +30,9 @@
         "pr-monitor",
         "pr-review",
         "run-monitor",
+        "inbox-monitor",
+        "teams",
+        "outlook",
         "sdd",
         "design",
         "planning",
@@ -41,6 +44,7 @@
         "./skills/pr-monitor",
         "./skills/pr-review",
         "./skills/run-monitor",
+        "./skills/inbox-monitor",
         "./skills/sdd-design",
         "./skills/sdd-plan",
         "./skills/sdd-implement",

@@ -47,6 +47,9 @@ jobs:
       - name: Test run monitor scripts and routing
         run: python3 -m unittest discover -s workflows/run-monitor/tests -v
 
+      - name: Test inbox monitor scripts and routing
+        run: python3 -m unittest discover -s workflows/inbox/tests -v
+
       - name: Test ship merge script and routing
         run: python3 -m unittest discover -s workflows/ship/tests -v
 

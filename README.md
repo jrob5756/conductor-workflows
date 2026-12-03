@@ -7,6 +7,8 @@ Sample workflow registry for [Conductor](https://github.com/microsoft/conductor)
 | Name | Description |
 |------|-------------|
 | `document-review` | Review-only scoring of a markdown document on technical accuracy and readability, with threshold short-circuit |
+| `inbox-answer` | Research one Teams or Outlook question with read-only access to code, work items, eng.ms and Microsoft 365, and draft a sourced reply. The draft appears as a card in your Teams self chat with an **Open reply** link that prefills the chat, or as an Outlook reply draft. Nothing is sent |
+| `inbox-monitor` | Watch Teams 1:1 chats, @mentions and Outlook mail addressed to you with token-free scripts. A small model picks the questions worth researching, and each becomes a detached `inbox-answer` run. Progress and drafts appear as cards in your Teams self chat, edited in place, and reactions overrule the gate, rate drafts or mute threads. Nothing is sent to anyone else |
 | `pr-monitor` | Monitor a GitHub repository's open pull requests and spawn detached `pr-review` workflows when a new non-draft PR is created (or moves from draft to ready) or a previously reviewed PR is updated and stays quiet for the debounce buffer (default 60m) |
 | `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded |
 | `run-monitor` | Watch local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. Each new problem is fingerprinted, redacted and analyzed by an agent that drafts a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data, and a human approves every issue before it is filed |
@@ -141,6 +143,68 @@ conductor run run-monitor@sample --web-bg --input poll_interval=10m --input stal
 conductor run run-monitor@sample --input dry_run=true
 ```
 
+### Inbox monitor behavior
+
+`inbox-monitor` watches Teams and Outlook (typically with `--web-bg` or
+`/workflows:inbox-monitor`) and drafts replies to questions research can
+answer. It needs `agency` signed in to the Teams, Mail and M365 MCP servers.
+Polling is deterministic Python and costs no tokens; a small model sees only
+messages that pass the rules, and the expensive model only researches what
+the small one picks.
+
+- **What it watches**: new messages in Teams 1:1 chats (`include_direct`),
+  @mentions of you in group chats, meeting chats and channels
+  (`include_mentions`), and Focused mail with you on the To line
+  (`include_mail`, internal senders only unless `internal_mail_only=false`).
+  Messages from you, bots and automated senders are ignored. Each poll costs
+  one ListChats call, one mention search and one mail query, plus message
+  reads only for 1:1 chats with something new.
+- **Rules before any model**: a thread waits until it has been quiet for
+  `settle` (default `10m`). It is dropped if you reply or read it first, so
+  chats you are actively in are left alone. After a draft, the thread cools
+  down for `cooldown` (default `2h`).
+- **The gate**: one batched call to `gate_model` (default `claude-haiku-4.5`,
+  no tools) decides which messages ask something research could answer.
+  Social messages, scheduling, acknowledgements, requests for actions and
+  decisions only you can make are skipped.
+- **Research**: each chosen thread becomes a detached `inbox-answer` run with
+  `research_model` (default `gpt-6.1-sol`), at most `max_concurrent_research`
+  at once (default `2`) and `max_research_per_hour` (default `6`); the rest
+  wait in the queue. The researcher has read-only tools only (no shell):
+  local checkouts under `repos_dir`, Azure DevOps (`ado_organization`),
+  GitHub's read-only endpoint, eng.ms, and Microsoft 365 search. Before
+  delivering, the run checks the thread again and drops the draft if you
+  already answered.
+- **Cards**: every thread gets one card in your Teams self chat, edited in
+  place: *Skipped* (with the gate's reason), *Queued*, *Researching* (with a
+  link to the run's dashboard), then *Draft ready* with the draft, the sources
+  as links, and the model, tokens and time. **Open reply** opens the Teams
+  chat with the draft in the compose box; you review it and press Send. For
+  mail, a reply-all draft is saved in the Outlook conversation instead.
+  Channel mentions link to the thread. Cards collapse or disappear once you
+  reply or read the thread.
+- **Reactions**: 👍 on a skipped card researches it anyway (and the gate sees
+  that correction next time), 👍 or 👎 on a draft rates it (👎 also stops
+  follow-ups on that thread), and 🔇 mutes the thread.
+- **Teams cache**: when the teams plugin's `teams_cache.py` is installed, the
+  monitor reads your identity and channel teams from it and keeps it warm with
+  the chats and messages it fetches anyway. Set `teams_cache=off` to skip it.
+- **Startup baseline & state**: the first run baselines what is already there
+  (`catch_up=true` looks back 24 hours instead). State persists at
+  `~/.conductor/inbox-monitor/state.json` (mode `0600`, since it holds message
+  previews; override with `state_file`, reset with `reset_state=true`).
+  `dry_run=true` looks back 24 hours, runs the gate and reports what it would
+  research or skip, without posting cards or starting runs.
+
+Run `inbox-answer` on its own to research one chat or email:
+
+```bash
+conductor run inbox-monitor@sample --web-bg
+conductor run inbox-monitor@sample --web-bg --input include_mail=false --input settle=5m
+conductor run inbox-monitor@sample --input dry_run=true
+conductor run inbox-answer@sample --input chat_id='19:...@unq.gbl.spaces'
+```
+
 ### PR review behavior
 
 Run `pr-review` from the repository containing an open pull request. Closed
@@ -266,6 +330,7 @@ starts a workflow on its own:
 | `workflows` | `ship` | The `ship` workflow, in the background. Returns a run ID and dashboard URL |
 | `workflows` | `pr-monitor` | The `pr-monitor` workflow, watching the current repository and spawning `pr-review` runs |
 | `workflows` | `pr-review` | The `pr-review` workflow on an existing pull request |
+| `workflows` | `inbox-monitor` | The `inbox-monitor` workflow, watching Teams and Outlook and drafting replies to questions in your self chat |
 | `workflows` | `run-monitor` | The `run-monitor` workflow, watching your local Conductor runs and drafting issues for the bugs it finds |
 | `workflows` | `sdd-design` | The `sdd-design` workflow |
 | `workflows` | `sdd-plan` | The `sdd-plan` workflow |
