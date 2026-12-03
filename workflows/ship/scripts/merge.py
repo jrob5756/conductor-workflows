@@ -3,12 +3,16 @@
 
 Usage:
     merge.py <name_with_owner> <pr_number> <branch> <worktree_path> <repo_root>
-             <default_branch> <issue_number> <gh_user>
+             <default_branch> <issue_number> <gh_user> <verified_head_sha>
 
 Always prints one JSON object and exits 0; the workflow routes on its fields.
 `merged` and `blocked_by_conflicts` are never both true, and a run that neither
 merged nor hit conflicts carries the reason in `error` so the workflow can fail
 loudly instead of ending as if it had shipped.
+
+Only `verified_head_sha`, the commit CI was waited on, is merged: a PR whose head
+moved since then is refused, and the merge itself passes `--match-head-commit`
+so GitHub rejects it if a push lands in between.
 
 This replaced an agent that drove the `merge-pr` skill: once that skill was
 marked `disable-model-invocation`, the agent could not load it, merged nothing
@@ -104,10 +108,10 @@ def conflict_summary(repo_root: str, base: str, branch: str) -> str:
     return f"GitHub reports `{branch}` conflicts with `{base}`; the conflicting files could not be listed locally."
 
 
-def merge(nwo: str, pr: str) -> tuple[dict, str]:
+def merge(nwo: str, pr: str, head_sha: str) -> tuple[dict, str]:
     """Squash-merge, re-reading the PR before every retry. Returns (view, error)."""
     for delay in (*BACKOFF, None):
-        rc, out, err = run(["gh", "pr", "merge", pr, "-R", nwo, "--squash"])
+        rc, out, err = run(["gh", "pr", "merge", pr, "-R", nwo, "--squash", "--match-head-commit", head_sha])
         view = read_pr(nwo, pr, settle=False)
         if view.get("state") == "MERGED":
             return view, ""
@@ -194,9 +198,12 @@ def issue_closed(nwo: str, issue: str) -> bool:
 
 
 def main(argv: list[str]) -> dict:
-    if len(argv) != 8:
-        return result(error="Usage: merge.py <nwo> <pr> <branch> <worktree> <repo_root> <base> <issue> <gh_user>")
-    nwo, pr, branch, worktree, repo_root, base, issue, gh_user = argv
+    if len(argv) != 9 or not re.fullmatch(r"[0-9a-f]{40}", argv[8]):
+        return result(error=(
+            "Usage: merge.py <nwo> <pr> <branch> <worktree> <repo_root> <base> <issue> <gh_user> "
+            "<verified_head_sha (40 hex)>"
+        ))
+    nwo, pr, branch, worktree, repo_root, base, issue, gh_user, verified_head = argv
     try:
         view = read_pr(nwo, pr)
     except RuntimeError as exc:
@@ -209,11 +216,16 @@ def main(argv: list[str]) -> dict:
     notes: list[str] = []
     if state == "MERGED":
         notes.append(f"PR #{pr} was already merged before this step ran.")
+    elif view.get("headRefOid") != verified_head:
+        return result(error=(
+            f"PR #{pr} head moved to {view.get('headRefOid')} after CI was verified on {verified_head}; "
+            "nothing was merged. Re-run the workflow's CI wait for the new head before merging."
+        ))
     elif view.get("mergeable") == "CONFLICTING":
         return result(ok=True, blocked_by_conflicts=True, conflict_summary=conflict_summary(repo_root, base, branch))
     else:
         try:
-            view, error = merge(nwo, pr)
+            view, error = merge(nwo, pr, verified_head)
         except RuntimeError as exc:
             return result(error=f"Could not confirm the merge of PR #{pr}: {exc}")
         if error:

@@ -76,19 +76,26 @@ class MergeTests(unittest.TestCase):
 
     def ship(self, fake, gh_user="me"):
         with patch.object(merge, "run", fake):
-            return merge.main(["o/r", "7", "feature/1-x", self.worktree, "/repo", "main", "1", gh_user])
+            return merge.main(["o/r", "7", "feature/1-x", self.worktree, "/repo", "main", "1", gh_user, HEAD])
 
     def test_clean_merge_squashes_and_cleans_up(self):
         fake = FakeGit([pr(), MERGED])
         out = self.ship(fake)
         self.assertEqual((out["ok"], out["merged"], out["error"]), (True, True, ""))
         self.assertEqual(out["merge_commit"], "c" * 40)
-        self.assertEqual(fake.ran("gh", "pr", "merge"), [["gh", "pr", "merge", "7", "-R", "o/r", "--squash"]])
+        self.assertEqual(fake.ran("gh", "pr", "merge"), [["gh", "pr", "merge", "7", "-R", "o/r", "--squash", "--match-head-commit", HEAD]])
         self.assertTrue(out["worktree_removed"] and out["branch_deleted"] and out["issue_closed"])
         self.assertIn(["git", "-C", "/repo", "worktree", "remove", self.worktree], fake.calls)
         self.assertIn(["git", "-C", "/repo", "branch", "-D", "feature/1-x"], fake.calls)
         self.assertIn(["git", "-C", "/repo", "push", "--quiet", "origin", "--delete", "feature/1-x"], fake.calls)
         self.assertFalse(any("--force" in c for c in fake.calls))
+
+    def test_head_moved_since_ci_was_verified_is_refused_without_merging(self):
+        fake = FakeGit([pr(headRefOid="b" * 40)])
+        out = self.ship(fake)
+        self.assertFalse(out["merged"] or out["blocked_by_conflicts"] or out["ok"])
+        self.assertIn("after CI was verified", out["error"])
+        self.assertFalse(fake.ran("gh", "pr", "merge") or fake.git("worktree") or fake.git("push"))
 
     def test_refused_merge_is_an_error_not_success(self):
         # The regression: nothing merged, no conflict, and the run still "completed".

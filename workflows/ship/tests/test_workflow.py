@@ -45,5 +45,36 @@ class MergeRoutingTests(unittest.TestCase):
         self.assertEqual(first_route("merge", blocked, autopilot=True, resolver_round=2), "merge_blocked")
 
 
+
+class CiWaitRoutingTests(unittest.TestCase):
+    def test_publish_always_waits_for_ci_before_any_merge(self):
+        for autopilot in (False, True):
+            with self.subTest(autopilot=autopilot):
+                context = {
+                    "output": {}, "workflow": {"input": {"autopilot": autopilot}},
+                    "review": {"output": {"merge_readiness": "ready"}},
+                }
+                routes = [r for r in AGENTS["publish"]["routes"]
+                          if r.get("when") is None
+                          or Environment().from_string(r["when"]).render(**context).strip() == "True"]
+                self.assertEqual(routes[0]["to"], "ci_wait")
+        self.assertNotIn("merge", [r["to"] for r in AGENTS["publish"]["routes"]])
+
+    def test_ci_result_gates_the_merge(self):
+        self.assertEqual(first_route("ci_wait", {"passed": True}), "merge_gate")
+        self.assertEqual(first_route("ci_wait", {"passed": False}), "ci_failed_gate")
+        self.assertEqual(first_route("ci_wait", {"passed": True}, autopilot=True), "merge")
+        self.assertEqual(first_route("ci_wait", {"passed": False}, autopilot=True), "ci_failed")
+        self.assertEqual(AGENTS["ci_failed"]["status"], "failed")
+        options = {o["value"]: o["route"] for o in AGENTS["ci_failed_gate"]["options"]}
+        self.assertEqual(options, {"retry": "ci_wait", "merge": "merge", "stop": "stopped"})
+
+    def test_merge_is_pinned_to_the_ci_verified_head(self):
+        self.assertEqual(AGENTS["merge"]["args"][-1], "{{ ci_wait.output.head_sha }}")
+
+    def test_resolved_conflicts_wait_for_ci_again(self):
+        self.assertEqual(first_route("conflict_resolver", {"resolved": True}), "ci_wait")
+
+
 if __name__ == "__main__":
     unittest.main()

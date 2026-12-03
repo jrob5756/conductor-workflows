@@ -30,19 +30,24 @@
 #     ↓                       (skipped when the review found nothing)
 #   publish                   [git-workflow skill] mark ready for review
 #     ↓
+#   ci_wait (script) ←─────┐  pr-review's CI logic: reuse, approve or re-run
+#     ↓  ↘ ci_failed_gate ─┘  once, then wait on the pinned head; failed →
+#     ↓                       re-run / merge anyway / stop (human gate)
 #   merge_gate                merge / don't merge (human gate)
 #     ↓
 #   merge (script) ────→ merge_conflicts   the branch conflicts with the base:
 #     ↓                       ↓            resolve them / stop (human gate)
 #     ↓                  conflict_resolver merge the base branch in, resolve,
-#     ↓                       ↓            re-verify, push, then merge again
-#     ↓ ←────────────────────┘
-#   $end                      squash, delete branch, remove the worktree —
+#     ↓                       ↓            re-verify, push, then wait for CI
+#     ↓                       ↓            again before merging
+#   $end                      squash the CI-verified head only, delete branch,
+#                             remove the worktree —
 #                             from the repo root, NOT the worktree it deletes.
 #                             Not merged and not conflicting → merge_failed
 #
 # Loops
-#   Two, and a human drives both. The coder runs once, and if it does not
+#   Three, and a human drives all of them. If CI does not pass,
+#   `ci_failed_gate` asks whether to re-run it. The coder runs once, and if it does not
 #   finish, `implementation_stalled` asks whether to run it again. If the merge
 #   is blocked by conflicts, `merge_conflicts` asks whether to resolve them and
 #   retry. Everything else is a straight line — `review_fixer` re-runs the
@@ -72,10 +77,11 @@
 #   without asking, so a plan you would have corrected at the gate reaches the
 #   default branch — leave it off unless the issue is genuinely routine.
 #
-#   Two things still stop an autopilot run, because neither is a human
+#   Three things still stop an autopilot run, because none is a human
 #   approval: a code review that reports unresolved blocking findings or
-#   `do_not_merge`, and merge conflicts it could not resolve. Both leave the
-#   pull request open and fail the run rather than landing the change.
+#   `do_not_merge`, CI that does not pass on the pull request's head, and
+#   merge conflicts it could not resolve. All leave the pull request open and
+#   fail the run rather than landing the change.
 #
 # Working directories
 #   Steps with no `working_dir` run in the directory you invoked
@@ -133,7 +139,9 @@
 #
 # Requires:
 #   - git and gh (GitHub CLI) on PATH, with `gh auth status` passing
-#   - python3 on PATH (used by the bootstrap and worktree_verify steps)
+#   - python3 on PATH (used by the bootstrap, worktree_verify, ci_wait and
+#     merge steps)
+#   - The sibling `pr-review` workflow, whose scripts/ci.py ci_wait imports
 #   - The plugins listed above installed from the `jason-tools` marketplace
 
 workflow:
@@ -173,6 +181,12 @@ workflow:
       required: false
       default: 2
       description: "How many times autopilot retries by itself before giving up — re-running a coder that did not finish, and re-attempting a merge whose conflicts were not resolved. Bounds the two loops a human would otherwise break. Ignored unless `autopilot` is true."
+
+    ignored_checks:
+      type: array
+      required: false
+      default: ["license/cla"]
+      description: "Exact, case-sensitive PR check names that the CI wait does not wait for or treat as failures, as in pr-review. Pass `[]` to wait on every check. Exclusions are disclosed in the CI summary."
 
   context:
     mode: explicit
@@ -1165,9 +1179,7 @@ agents:
       # actually resolved.
       - to: review_rejected
         when: "{{ workflow.input.autopilot and review is defined and (review.output.merge_readiness == 'do_not_merge' or (review_fixer is defined and not review_fixer.output.all_resolved)) }}"
-      - to: merge
-        when: "{{ workflow.input.autopilot }}"
-      - to: merge_gate
+      - to: ci_wait
 
   - name: review_rejected
     type: terminate
@@ -1187,6 +1199,87 @@ agents:
       {%- endif %}. The pull request is left open for a human to finish
       {%- if publish is defined %} — {{ publish.output.pr_url }}{% endif %}.
 
+  - name: ci_wait
+    description: Waits for CI on the pull request's current head the way pr-review does, and pins the commit that may be merged
+    # A script, not an agent: it reuses pr-review's ci.py (imported from the
+    # sibling workflow, not copied). It reuses passing or running Actions runs,
+    # approves fork runs awaiting approval, re-runs a failed run once, then waits
+    # up to 30 minutes for every run and every reported or required check on the
+    # pinned head. Merging is offered only for that head_sha.
+    type: script
+    command: python3
+    timeout: 2400
+    input:
+      - bootstrap.output.name_with_owner
+      - ship_draft.output.pr_number
+      - workflow.input.ignored_checks
+    args:
+      - "{{ workflow.dir }}/scripts/wait_for_ci.py"
+      - "{{ bootstrap.output.name_with_owner }}"
+      - "{{ ship_draft.output.pr_number }}"
+      - "{{ workflow.input.ignored_checks | tojson }}"
+    routes:
+      - to: merge
+        when: "{{ workflow.input.autopilot and output.passed }}"
+      - to: ci_failed
+        when: "{{ workflow.input.autopilot }}"
+      - to: merge_gate
+        when: "{{ output.passed }}"
+      - to: ci_failed_gate
+
+  - name: ci_failed
+    type: terminate
+    status: failed
+    input:
+      - ci_wait.output
+      - ship_draft.output.pr_url
+    reason: >-
+      Autopilot stopped before merging: CI did not pass on
+      {{ ci_wait.output.head_sha or 'the pull request head' }}. {{ ci_wait.output.summary }}
+      The pull request is left open with its worktree and branch intact —
+      {{ ship_draft.output.pr_url }}
+
+  - name: ci_failed_gate
+    type: human_gate
+    description: Reached when CI failed, timed out or could not be verified, so the human decides whether to re-run it, merge anyway or stop
+    prompt: |
+      ## CI did not pass — issue #{{ issue_resolver.output.issue_number }}
+
+      **{{ issue_resolver.output.issue_title }}**
+
+      {{ ship_draft.output.pr_url }}
+
+      Head commit: `{{ ci_wait.output.head_sha or 'unknown' }}`
+
+      {% if ci_wait.output.error %}
+      > **CI could not be verified:** {{ ci_wait.output.error }}
+      {% endif %}
+
+      {% for item in ci_wait.output.findings %}
+      - **{{ item.title }}:** {{ item.body }}
+      {% endfor %}
+
+      {% if ci_wait.output.start_summary %}
+      **CI start:** {{ ci_wait.output.start_summary }}
+      {% endif %}
+
+      ---
+
+      Re-running retries the failed runs once more and waits again (up to 30
+      minutes). Merging anyway squash-merges exactly the commit above, even
+      though its checks did not pass. Stopping leaves the pull request open
+      with its worktree and branch intact.
+    options:
+      - label: Re-run failed CI and wait again
+        value: retry
+        route: ci_wait
+      - label: Merge anyway
+        value: merge
+        route: merge
+      - label: Don't merge (leave the PR open)
+        value: stop
+        route: stopped
+
   - name: merge_gate
     type: human_gate
     description: The last stop before merge — the human reads the PR and decides whether it lands
@@ -1205,7 +1298,7 @@ agents:
       {% endif %}
 
       **Mergeable:** {{ publish.output.mergeable }}
-      **Checks:** {{ publish.output.checks_summary }}
+      **CI:** passed on `{{ ci_wait.output.head_sha }}`. {{ ci_wait.output.summary }}
 
       ---
 
@@ -1249,8 +1342,9 @@ agents:
 
       ---
 
-      Merging squashes the PR, deletes the remote and local branch, and removes
-      the worktree at `{{ worktree_verify.output.worktree_path }}`.
+      Merging squashes exactly `{{ ci_wait.output.head_sha }}` (it is refused if
+      the branch moved since CI passed), deletes the remote and local branch, and
+      removes the worktree at `{{ worktree_verify.output.worktree_path }}`.
     options:
       - label: Merge & clean up
         value: merge
@@ -1282,6 +1376,7 @@ agents:
       - issue_resolver.output.issue_number
       - worktree_verify.output.worktree_path
       - worktree_verify.output.branch
+      - ci_wait.output.head_sha
     args:
       - "{{ workflow.dir }}/scripts/merge.py"
       - "{{ bootstrap.output.name_with_owner }}"
@@ -1292,6 +1387,7 @@ agents:
       - "{{ bootstrap.output.default_branch }}"
       - "{{ issue_resolver.output.issue_number }}"
       - "{{ bootstrap.output.gh_user }}"
+      - "{{ ci_wait.output.head_sha }}"
     routes:
       - to: merge_failed
         when: "{{ not output.merged and not output.blocked_by_conflicts }}"
@@ -1511,7 +1607,9 @@ agents:
         type: boolean
         description: True when the merge commit was pushed to the pull request branch
     routes:
-      - to: merge
+      # The resolution pushed a merge commit, so CI is waited on again before
+      # anything is merged.
+      - to: ci_wait
         when: "{{ output.resolved }}"
       - to: merge_conflicts
         when: "{{ not workflow.input.autopilot }}"
@@ -1538,12 +1636,14 @@ agents:
     status: success
     input:
       - merge_conflicts.output?
+      - ci_failed_gate.output?
       - merge_gate.output?
       - implementation_stalled.output?
       - plan_approval.output?
     reason: >-
       Stopped at your request during
       {%- if merge_conflicts is defined and merge_conflicts.output.selected == 'stop' %} the merge-conflict gate — the pull request is left open with its conflicts, worktree and branch intact
+      {%- elif ci_failed_gate is defined and ci_failed_gate.output.selected == 'stop' %} the failed-CI gate — the pull request is left open with its worktree and branch intact
       {%- elif merge_gate is defined and merge_gate.output.selected == 'stop' %} the merge gate — the pull request is left open
       {%- elif implementation_stalled is defined and implementation_stalled.output.selected == 'stop' %} the implementation checkpoint — changes are uncommitted in the worktree
       {%- elif plan_approval is defined and plan_approval.output.selected == 'stop' %} plan approval — nothing was written to the repository
@@ -1574,6 +1674,8 @@ output:
   review_fixes_applied: "{{ review_fixer.output.summary if review_fixer is defined else '' }}"
   review_all_resolved: "{{ review_fixer.output.all_resolved if review_fixer is defined else true }}"
   unresolved_findings: "{{ review_fixer.output.unresolved if review_fixer is defined else [] }}"
+  ci_passed: "{{ ci_wait.output.passed if ci_wait is defined else false }}"
+  ci_summary: "{{ ci_wait.output.summary if ci_wait is defined else '' }}"
   merged: "{{ merge.output.merged if merge is defined else false }}"
   merge_commit: "{{ merge.output.merge_commit if merge is defined else '' }}"
   merge_blocked_by_conflicts: "{{ merge.output.blocked_by_conflicts if merge is defined else false }}"
