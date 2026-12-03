@@ -8,6 +8,9 @@ workflows:
   pr-review:
     description: "Reviews open pull requests for repository fit and implementation quality in isolated worktrees. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded."
     path: workflows/pr-review/workflow.yaml
+  run-monitor:
+    description: "Watches local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. New problems are fingerprinted, redacted and analyzed by an agent that drafts a generic issue for engine bugs (microsoft/conductor) or bugs in this registry's workflows; a leak check blocks personal or local data and a human approves every issue before it is filed."
+    path: workflows/run-monitor/workflow.yaml
   sdd-design:
     description: "Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan)"
     path: workflows/sdd/design.yaml

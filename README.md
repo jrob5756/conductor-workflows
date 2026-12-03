@@ -9,6 +9,7 @@ Sample workflow registry for [Conductor](https://github.com/microsoft/conductor)
 | `document-review` | Review-only scoring of a markdown document on technical accuracy and readability, with threshold short-circuit |
 | `pr-monitor` | Monitor a GitHub repository's open pull requests and spawn detached `pr-review` workflows when a new non-draft PR is created (or moves from draft to ready) or a previously reviewed PR is updated and stays quiet for the debounce buffer (default 60m) |
 | `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded |
+| `run-monitor` | Watch local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. Each new problem is fingerprinted, redacted and analyzed by an agent that drafts a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data, and a human approves every issue before it is filed |
 | `sdd-design` | Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan) |
 | `sdd-plan` | Solution design + implementation plan with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge. Optional `design` input switches it to plan-only mode, consuming an existing design document (e.g. one produced by `sdd-design`) |
 | `sdd-implement` | Implement a plan epic-by-epic in an isolated git worktree, with epic-level and plan-level review. The coder, fixers, and reviewers can ask human questions when the plan or code cannot settle a decision |
@@ -86,6 +87,58 @@ review never block monitoring or other PRs.
 conductor run pr-monitor@sample --web-bg
 conductor run pr-monitor@sample --web-bg --input poll_interval=10m --input re_review_buffer=60m
 conductor run pr-monitor@sample --input catch_up=true --input dry_run=true --input max_polls=1
+```
+
+### Run monitor behavior
+
+`run-monitor` watches the Conductor runs on your machine (typically with
+`--web-bg` or `/workflows:run-monitor`) and turns real problems into GitHub
+issues. Detection is deterministic Python and costs no tokens. An agent runs
+only for a problem nobody has analyzed yet, and you approve every issue before
+it is filed.
+
+- **What it detects**: in finished runs, a step that failed the run, MCP
+  failures, structured output the engine had to repair, iteration limits the
+  engine flags as a possible loop, a step calling the same tool with identical
+  arguments `loop_threshold` times in a row, steps costing `cost_outlier_factor`
+  times their usual median, and Python tracebacks raised inside the engine. In
+  live runs, an agent step silent for `stall_after` while nothing is awaited,
+  and tool loops. A background run whose process died without an outcome counts
+  as a crash. Runs you stopped and explicit `terminate` steps are not problems.
+- **Fingerprints**: each problem is reduced to a fingerprint (detector,
+  workflow, step, error type and the shape of the message). A recurrence bumps a
+  counter instead of reaching the analyst again, and filed issues carry the
+  fingerprint so no later run files it twice.
+- **Analysis**: the agent reads only a redacted evidence bundle, plus the
+  installed engine source and, for this registry's own workflows, the workflow
+  file. It classifies the problem as an `engine` bug (filed in
+  `microsoft/conductor`), a `workflow` bug (filed in
+  `jrob5756/conductor-workflows`), an `environment` problem, or `noise`, checks
+  newer releases and existing issues, and drafts a generic issue or a comment on
+  a duplicate.
+- **Privacy**: tool arguments and results, prompts, messages, reasoning, inputs
+  and outputs are never read into the evidence. What remains passes through a
+  redactor that replaces home directories, usernames, hosts, logins, names,
+  emails, tokens, IPs, private repositories, paths, hashes and identifiers with
+  placeholders. Workflows outside this registry are anonymized, and their own
+  bugs are never filed. A leak check then scans each draft for every removed
+  value and the same patterns. It asks for a new draft (three at most) and runs
+  once more right before filing.
+- **The gate**: shows the target repository, the draft and the evidence. File
+  it, revise it with feedback, skip it (asked again if it recurs), mute it for
+  good, or stop. `autopilot=true` files clean medium- and high-confidence drafts
+  without asking and skips the rest; leaving it off is strongly recommended.
+- **Startup baseline & state**: the first run baselines existing runs, so only
+  runs that finish later are analyzed (`catch_up=true` analyzes them too).
+  State persists at `~/.conductor/run-monitor/state.json` (override with
+  `state_file`, reset with `reset_state=true`), with case files beside it,
+  readable only by you. `dry_run=true` scans every existing run once and lists
+  what it would raise, without queuing or saving anything.
+
+```bash
+conductor run run-monitor@sample --web-bg
+conductor run run-monitor@sample --web-bg --input poll_interval=10m --input stall_after=1h
+conductor run run-monitor@sample --input dry_run=true
 ```
 
 ### PR review behavior
@@ -213,6 +266,7 @@ starts a workflow on its own:
 | `workflows` | `ship` | The `ship` workflow, in the background. Returns a run ID and dashboard URL |
 | `workflows` | `pr-monitor` | The `pr-monitor` workflow, watching the current repository and spawning `pr-review` runs |
 | `workflows` | `pr-review` | The `pr-review` workflow on an existing pull request |
+| `workflows` | `run-monitor` | The `run-monitor` workflow, watching your local Conductor runs and drafting issues for the bugs it finds |
 | `workflows` | `sdd-design` | The `sdd-design` workflow |
 | `workflows` | `sdd-plan` | The `sdd-plan` workflow |
 | `workflows` | `sdd-implement` | The `sdd-implement` workflow |

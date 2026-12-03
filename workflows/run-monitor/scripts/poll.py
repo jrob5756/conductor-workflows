@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""One monitor cycle: wait out the poll interval, scan Conductor runs, queue new problems.
+
+Token-free. Finished runs are read once; live runs are re-read every cycle
+for stalls and tool loops. Each problem is fingerprinted so a recurrence
+bumps a counter instead of reaching the analyst again.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import time
+
+from common import (
+    MAX_CONSECUTIVE_ERRORS,
+    emit,
+    load_state,
+    parse_iso,
+    read_stdin_json,
+    save_state,
+    state_lock,
+    to_iso,
+    utc_now,
+)
+from detect import (
+    RunLog,
+    detect_crash,
+    detect_engine_tracebacks,
+    detect_finished,
+    detect_live,
+    fingerprint,
+    normalize_message,
+    parse_log,
+    update_baselines,
+)
+
+ABANDON_AFTER_SECONDS = 7 * 86400
+MAX_OCCURRENCES = 5
+# Statuses that a recurrence puts back in the queue. Everything else (queued,
+# analyzing, filed, dismissed, muted, blocked) only bumps the counter.
+REQUEUE_ON_RECURRENCE = ("new", "skipped", "error")
+
+
+def pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def registered_runs() -> dict[str, int]:
+    """Event-log path -> PID for background runs in Conductor's run registry."""
+    found: dict[str, int] = {}
+    for entry in (Path.home() / ".conductor" / "runs").glob("*.json"):
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("event_log_path"), str):
+            found[os.path.realpath(data["event_log_path"])] = data.get("pid")
+    return found
+
+
+def poll_delay_seconds(state: dict, session_id: str, interval: int, now) -> float:
+    """Seconds left in the interval since this session's previous poll; the first poll never waits."""
+    if interval <= 0 or not session_id or state.get("last_poll_session_id") != session_id:
+        return 0.0
+    last = parse_iso(state.get("last_poll_at"))
+    if last is None:
+        return 0.0
+    return max(0.0, min(float(interval), interval - (now - last).total_seconds()))
+
+
+def record_occurrence(state: dict, occ: dict, now_iso: str, *, queue: bool) -> tuple[str, bool]:
+    """Fold an occurrence into its signature. Returns the fingerprint and whether it was queued."""
+    fp = fingerprint(occ)
+    seen = to_iso(datetime.fromtimestamp(occ["timestamp"], timezone.utc)) if occ.get("timestamp") else now_iso
+    sig = state["signatures"].setdefault(fp, {
+        "status": "new",
+        "kind": occ["kind"],
+        "workflow": occ["workflow"],
+        "step": occ["step"],
+        "error_type": occ["error_type"],
+        "shape": normalize_message(str(occ.get("message", ""))),
+        "first_seen": seen,
+        "count": 0,
+        "runs": [],
+        "occurrences": [],
+    })
+    sig["count"] = int(sig.get("count") or 0) + 1
+    sig["first_seen"] = min(sig.get("first_seen") or seen, seen)
+    sig["last_seen"] = max(sig.get("last_seen") or seen, seen)
+    if occ["run_key"] not in sig["runs"]:
+        sig["runs"] = (sig["runs"] + [occ["run_key"]])[-50:]
+    sig["occurrences"] = (sig["occurrences"] + [occ])[-MAX_OCCURRENCES:]
+    queued = False
+    if queue and sig["status"] in REQUEUE_ON_RECURRENCE:
+        sig["status"] = "queued"
+        if fp not in state["queue"]:
+            state["queue"].append(fp)
+        queued = True
+    return fp, queued
+
+
+def scan(state: dict, cfg: dict, *, now: float, baseline_only: bool) -> list[dict]:
+    """Inspect every event log and return the new occurrences, recording runs as they finish."""
+    log_dir = Path(cfg["log_dir"])
+    ignore = set(cfg.get("ignore_workflows") or [])
+    registry = registered_runs()
+    now_iso = to_iso(utc_now())
+    found: list[dict] = []
+    for path in sorted(log_dir.glob("*.events.jsonl")):
+        rec = state["runs"].setdefault(path.name, {"finished": False, "flagged": [], "seen_at": now_iso})
+        if rec.get("finished"):
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        run: RunLog = parse_log(path)
+        registered = os.path.realpath(path) in registry
+        alive = pid_alive(registry.get(os.path.realpath(path), run.system.get("pid")))
+        if not run.workflow or run.workflow in ignore:
+            rec["finished"] = bool(run.terminal) or not alive
+            continue
+
+        if run.terminal:
+            occs = [] if baseline_only else detect_finished(
+                run, baselines=state["baselines"], engine_dir=cfg.get("engine_dir", ""),
+                loop_threshold=int(cfg.get("loop_threshold") or 0),
+                cost_factor=float(cfg.get("cost_outlier_factor") or 0),
+                min_cost=float(cfg.get("min_outlier_cost") or 0),
+                min_samples=int(cfg.get("baseline_samples") or 0),
+            )
+            update_baselines(run, state["baselines"])
+            rec["finished"] = True
+        elif alive:
+            occs = [] if baseline_only else detect_live(
+                run, now=now, stall_after=int(cfg.get("stall_after_seconds") or 0),
+                loop_threshold=int(cfg.get("loop_threshold") or 0),
+            )
+        else:
+            stale = now - (run.last_ts or mtime) > ABANDON_AFTER_SECONDS
+            occs = [] if baseline_only or stale or not registered else [
+                *detect_crash(run), *detect_engine_tracebacks(run, cfg.get("engine_dir", "")),
+            ]
+            rec["finished"] = True
+
+        for occ in occs:
+            if occ["key"] in rec["flagged"]:
+                continue
+            rec["flagged"].append(occ["key"])
+            found.append(occ)
+    return found
+
+
+def summarize(found: list[dict], queued: int, polls: int, waiting: int) -> str:
+    if not found:
+        return f"Poll #{polls}: no new problems; {waiting} case(s) queued."
+    kinds: dict[str, int] = {}
+    for occ in found:
+        kinds[occ["kind"]] = kinds.get(occ["kind"], 0) + 1
+    detail = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items()))
+    return f"Poll #{polls}: {len(found)} new occurrence(s) ({detail}); {queued} newly queued, {waiting} waiting."
+
+
+def main() -> None:
+    cfg = read_stdin_json()
+    state_path = Path(str(cfg.get("state_file") or ""))
+    session_id = str(cfg.get("session_id") or "")
+    dry_run = bool(cfg.get("dry_run"))
+    max_polls = int(cfg.get("max_polls") or 0)
+
+    with state_lock(state_path):
+        state = load_state(state_path)
+        new_session = state.get("last_poll_session_id") != session_id
+        if new_session:
+            state["session_polls"] = 0
+            # Cases left mid-analysis by a stopped session go back to the front of the queue.
+            for fp, sig in state["signatures"].items():
+                if sig.get("status") == "analyzing":
+                    sig["status"] = "queued"
+                    if fp not in state["queue"]:
+                        state["queue"].insert(0, fp)
+        if not dry_run:
+            save_state(state_path, state)
+
+    if max_polls and state["session_polls"] >= max_polls and not state["queue"]:
+        emit({"ok": True, "should_stop": True, "queued": 0, "new_findings": [],
+              "session_polls": state["session_polls"], "consecutive_errors": 0,
+              "summary": f"Stopped after {state['session_polls']} poll(s)."})
+
+    delay = poll_delay_seconds(state, session_id, int(cfg.get("poll_interval_seconds") or 0), utc_now())
+    if delay > 0:
+        time.sleep(delay)
+
+    try:
+        with state_lock(state_path):
+            state = load_state(state_path) if not dry_run else state
+            # A dry run persists nothing, so it inspects existing runs rather than baselining them.
+            baseline_only = not state["initialized_at"] and not cfg.get("catch_up") and not dry_run
+            found = scan(state, cfg, now=time.time(), baseline_only=baseline_only)
+            now_iso = to_iso(utc_now())
+            queued, findings = 0, []
+            for occ in found:
+                fp, was_queued = record_occurrence(state, occ, now_iso, queue=not dry_run)
+                queued += was_queued
+                findings.append({"fingerprint": fp, "kind": occ["kind"], "workflow": occ["workflow"],
+                                 "step": occ["step"], "error_type": occ["error_type"],
+                                 "status": state["signatures"][fp]["status"]})
+            state["initialized_at"] = state["initialized_at"] or now_iso
+            state["session_polls"] = int(state["session_polls"]) + 1
+            state["last_poll_session_id"] = session_id
+            state["last_poll_at"] = now_iso
+            state["consecutive_errors"] = 0
+            if not dry_run:
+                save_state(state_path, state)
+        polls = state["session_polls"]
+        summary = summarize(found, queued, polls, len(state["queue"]))
+        if baseline_only:
+            summary = f"Poll #{polls}: baselined existing runs; only runs from now on are analyzed."
+        if dry_run:
+            summary = "[dry-run] " + summary + " Nothing was queued."
+        emit({
+            "ok": True,
+            "should_stop": dry_run or (bool(max_polls) and polls >= max_polls and not state["queue"]),
+            "queued": 0 if dry_run else len(state["queue"]),
+            "new_findings": findings,
+            "session_polls": polls,
+            "consecutive_errors": 0,
+            "summary": summary,
+        })
+    except Exception as exc:  # noqa: BLE001 - every failure is reported and counted
+        with state_lock(state_path):
+            state = load_state(state_path)
+            errors = int(state.get("consecutive_errors") or 0) + 1
+            state["consecutive_errors"] = errors
+            state["last_poll_session_id"] = session_id
+            state["last_poll_at"] = to_iso(utc_now())
+            save_state(state_path, state)
+        emit({"ok": False, "should_stop": False, "queued": 0, "new_findings": [],
+              "session_polls": int(state.get("session_polls") or 0), "consecutive_errors": errors,
+              "error": f"{type(exc).__name__}: {exc}",
+              "summary": f"Poll failed ({errors}/{MAX_CONSECUTIVE_ERRORS}): {exc}"})
+
+
+if __name__ == "__main__":
+    main()

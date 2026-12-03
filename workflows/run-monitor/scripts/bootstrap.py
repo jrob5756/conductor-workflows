@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Preflight for run-monitor: validate inputs, check gh, locate the engine and the public workflows."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+from common import (
+    MAX_WAIT_SECONDS,
+    default_log_dir,
+    default_state_path,
+    emit,
+    parse_duration_seconds,
+    read_stdin_json,
+)
+
+REPO_RE = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
+
+
+TRANSIENT = re.compile(r"timeout|timed out|TLS handshake|connection (?:reset|refused)|EOF|"
+                       r"temporar|no such host|network is unreachable|HTTP 5\d\d", re.IGNORECASE)
+
+
+def fail(message: str) -> None:
+    emit({"ok": False, "error": message, "state_file": "", "summary": message})
+
+
+def run(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{args[0]} timed out after {timeout}s"
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def run_gh(args: list[str], attempts: int = 3) -> tuple[int, str, str]:
+    """Run gh, retrying network blips so a flaky connection does not end the monitor."""
+    for attempt in range(attempts):
+        rc, out, err = run(["gh", *args])
+        if rc == 0 or not TRANSIENT.search(err) or attempt == attempts - 1:
+            return rc, out, err
+        time.sleep(2 * (attempt + 1))
+    return rc, out, err
+
+
+def non_negative(value: object, name: str, *, integer: bool = True) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative number, not boolean.")
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a non-negative number (got {value!r}).") from exc
+    if number < 0 or (integer and not number.is_integer()):
+        kind = "integer" if integer else "number"
+        raise ValueError(f"{name} must be a non-negative {kind} (got {value!r}).")
+    return int(number) if integer else number
+
+
+def engine_dir() -> str:
+    """The installed Conductor package directory, read from the CLI's own interpreter."""
+    exe = shutil.which("conductor")
+    if not exe:
+        return ""
+    try:
+        with open(exe, encoding="utf-8", errors="replace") as handle:
+            first = handle.readline().strip()
+    except OSError:
+        return ""
+    python = first[2:].strip().split()[0] if first.startswith("#!") else ""
+    if not python or not os.path.exists(python):
+        return ""
+    rc, out, _ = run([python, "-c", "import conductor, os; print(os.path.dirname(conductor.__file__))"])
+    return out if rc == 0 and os.path.isdir(out) else ""
+
+
+def public_workflows(workflow_dir: str) -> tuple[str, dict[str, str]]:
+    """The registry root and its published workflows (name -> path), read from index.yaml.
+
+    Parsed with regular expressions so the monitor needs no YAML library.
+    """
+    root = Path(workflow_dir).resolve().parents[1] if workflow_dir else None
+    index = root / "index.yaml" if root else None
+    if not root or not index or not index.is_file():
+        return "", {}
+    found: dict[str, str] = {}
+    for match in re.finditer(r"^\s+path:\s*['\"]?([^'\"\s]+)", index.read_text(encoding="utf-8"), re.MULTILINE):
+        rel = match.group(1)
+        target = root / rel
+        if not target.is_file():
+            continue
+        name = re.search(r"^workflow:\s*\n(?:[ \t]+.*\n)*?[ \t]+name:\s*['\"]?([\w.-]+)",
+                         target.read_text(encoding="utf-8"), re.MULTILINE)
+        if name:
+            found[name.group(1)] = rel
+    return str(root), found
+
+
+def main(argv: list[str]) -> None:
+    try:
+        workflow_dir = argv[0] if argv else ""
+        cfg = read_stdin_json()
+        poll_interval = parse_duration_seconds(cfg.get("poll_interval", "5m"), allow_zero=False,
+                                               max_seconds=MAX_WAIT_SECONDS)
+        stall_after = parse_duration_seconds(cfg.get("stall_after", "45m"))
+        loop_threshold = non_negative(cfg.get("loop_threshold", 8), "loop_threshold")
+        cost_factor = non_negative(cfg.get("cost_outlier_factor", 3), "cost_outlier_factor", integer=False)
+        min_cost = non_negative(cfg.get("min_outlier_cost", 1), "min_outlier_cost", integer=False)
+        baseline_samples = non_negative(cfg.get("baseline_samples", 5), "baseline_samples")
+        max_polls = non_negative(cfg.get("max_polls", 0), "max_polls")
+        ignore = cfg.get("ignore_workflows") or []
+        if not isinstance(ignore, list) or not all(isinstance(x, str) for x in ignore):
+            raise ValueError("ignore_workflows must be a list of workflow names.")
+
+        repos = {}
+        for key in ("engine_repo", "workflows_repo"):
+            value = str(cfg.get(key) or "").strip()
+            if not REPO_RE.match(value):
+                raise ValueError(f"{key} must be an owner/repository slug (got {value!r}).")
+            repos[key] = value
+
+        log_dir = Path(os.path.expanduser(str(cfg.get("log_dir") or ""))).resolve() if cfg.get("log_dir") \
+            else default_log_dir()
+        state_file = Path(os.path.expanduser(str(cfg.get("state_file") or ""))).resolve() \
+            if cfg.get("state_file") else default_state_path()
+
+        if cfg.get("reset_state") and not cfg.get("dry_run"):
+            for stale in (state_file, state_file.parent / "cases"):
+                if stale.is_dir():
+                    shutil.rmtree(stale)
+                elif stale.exists():
+                    stale.unlink()
+
+        if not shutil.which("gh"):
+            fail("Could not find 'gh' (GitHub CLI) on PATH; it is needed to search and file issues.")
+        rc, login, err = run_gh(["api", "user", "--jq", ".login"])
+        if rc != 0 or not login:
+            if TRANSIENT.search(err):
+                fail(f"Could not reach GitHub ({err}). Check the connection and start the monitor again.")
+            fail(f"gh is not authenticated for github.com ({err or 'no login returned'}). Run 'gh auth login'.")
+        notices = []
+        for key, repo in repos.items():
+            rc, out, err = run_gh(["repo", "view", repo, "--json", "hasIssuesEnabled", "--jq", ".hasIssuesEnabled"])
+            if rc != 0 and TRANSIENT.search(err):
+                # Filing is hours away at the earliest; file_issue reports it if GitHub is still unreachable.
+                notices.append(f"Could not confirm {repo} accepts issues ({err}).")
+            elif rc != 0:
+                fail(f"Cannot read {repo} ({key}) as {login}: {err}")
+            elif out.strip() != "true":
+                fail(f"{repo} ({key}) does not accept issues.")
+
+        registry_root, public = public_workflows(workflow_dir)
+        engine = engine_dir()
+        rc, version, _ = run(["conductor", "--version"]) if shutil.which("conductor") else (1, "", "")
+        emit({
+            "ok": True,
+            "error": "",
+            "session_id": uuid.uuid4().hex[:12],
+            "log_dir": str(log_dir),
+            "state_file": str(state_file),
+            "engine_dir": engine,
+            "conductor_version": version.split()[-1].lstrip("v") if rc == 0 and version else "",
+            "registry_root": registry_root,
+            "public_workflows": public,
+            "engine_repo": repos["engine_repo"],
+            "workflows_repo": repos["workflows_repo"],
+            "poll_interval_seconds": poll_interval,
+            "stall_after_seconds": stall_after,
+            "loop_threshold": loop_threshold,
+            "cost_outlier_factor": cost_factor,
+            "min_outlier_cost": min_cost,
+            "baseline_samples": baseline_samples,
+            "max_polls": max_polls,
+            "ignore_workflows": ignore,
+            "summary": " ".join([f"Watching {log_dir} for Conductor runs; filing as {login}.", *notices]),
+        })
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        fail(f"run-monitor preflight failed: {exc}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
