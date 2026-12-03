@@ -7,7 +7,7 @@ Public workflow registry for [Conductor](https://github.com/microsoft/conductor)
 | Name | Description |
 |------|-------------|
 | `document-review` | Review-only scoring of a markdown document on technical accuracy and readability, with threshold short-circuit |
-| `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded |
+| `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded |
 | `run-issue` | Analyze one problem `run-monitor` found, from redacted evidence only, and draft a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data and a human gate decides whether it is filed. `run-monitor` launches one per case in the background |
 | `run-monitor` | Watch local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. Each new problem is fingerprinted and redacted. A decision model closes clear environment problems and noise, and every other case goes to a detached `run-issue` run that drafts a privacy-safe issue and waits at its own gate, so the monitor keeps watching |
 | `sdd-design` | Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan) |
@@ -155,12 +155,13 @@ and it reuses already passing/running CI. Actual test failures still become
 blocking review findings. Permission changes after review begins can still make
 later operations fail; publication never blindly retries an uncertain write.
 
-Two inputs control repository-specific policy without changing the workflow:
+Three inputs control repository-specific policy without changing the workflow:
 
 | Input | Default | Behavior |
 |-------|---------|----------|
 | `ignored_checks` | `["license/cla"]` | Exact, case-sensitive PR check names excluded from review-time waiting and findings. Pass `[]` to inspect every check, or a different array to replace the default. Exclusions are disclosed in the CI summary. |
-| `merge` | `true` | Offer merge-readiness inspection and a separate human-confirmed merge after approval. Set `false` to finish after review/approval and cleanup, without merge checks or prompts. |
+| `merge` | `true` | Approving also squash-merges the reviewed head once a fresh readiness check passes; if something blocks it, a gate shows the blockers and lets you recheck. Set `false` to finish after review/approval and cleanup, without merge checks or merging. |
+| `auto_approve` | `true` | On a follow-up where every earlier point was addressed and nothing new or failing turned up, approve (and merge, with `merge=true`) without asking. A draft, your own PR, unreadable threads or older comments, or a review left under another `gh` account still asks. Set `false` to always ask. |
 
 ```bash
 conductor run pr-review@public --input pr=572 --input merge=false
@@ -170,8 +171,7 @@ conductor run pr-review@public --input pr=572 --input 'ignored_checks=["license/
 
 Exclusions never bypass merge requirements or suppress underlying Actions run
 failures. A pending or failing required CLA check can therefore still block
-merging when `merge=true`. Enabling merge does not authorize an automatic merge;
-the separate human gate is retained.
+merging when `merge=true`; the merge never bypasses checks or branch protections.
 
 CI startup distinguishes passing results reused, runs already in progress,
 fork approvals, and retries of failed runs. The workflow still inspects fresh

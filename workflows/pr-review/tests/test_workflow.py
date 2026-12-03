@@ -177,7 +177,8 @@ class WorkflowRoutingTests(unittest.TestCase):
             "followup_triage",
         )
         self.assertEqual(
-            self.route("build_followup_questions", {"ok": True, "question_count": 0}),
+            self.route("build_followup_questions", {"ok": True, "question_count": 0},
+                       **self.clean_followup(auto_approve=False)),
             "followup_clear_gate",
         )
         for name in ("followup_gate", "followup_clear_gate"):
@@ -201,21 +202,47 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual(self.route("apply_triage", {"ok": False}), "cleanup")
         self.assertEqual(self.agents["review_clear_gate"]["options"][0]["route"], "approval_writer")
 
-    def test_approval_and_merge_are_separate(self):
+    @staticmethod
+    def clean_followup(auto_approve=True, **overrides):
+        context = {
+            "workflow": {"input": {"auto_approve": auto_approve}},
+            "pr_resolver": {"output": {"state": "OPEN", "is_draft": False, "author": "them", "gh_user": "me"}},
+            "prior_review": {"output": {"items_dropped": 0, "other_login_items": 0, "thread_error": ""}},
+        }
+        for key, value in overrides.items():
+            step, field = key.split("__")
+            context[step]["output"][field] = value
+        return context
+
+    def test_followups_with_everything_addressed_approve_without_a_gate(self):
+        route = lambda count, **ctx: self.route("build_followup_questions", {"ok": True, "question_count": count}, **ctx)
+        self.assertEqual(route(0, **self.clean_followup()), "auto_approval")
+        self.assertEqual(self.route("auto_approval", {}), "confirm_threads_approve")
+        self.assertEqual(route(1, **self.clean_followup()), "followup_triage")
+        for unusual in ({"pr_resolver__is_draft": True}, {"pr_resolver__state": "CLOSED"},
+                        {"pr_resolver__author": "ME"}, {"prior_review__items_dropped": 2},
+                        {"prior_review__other_login_items": 1}, {"prior_review__thread_error": "403"}):
+            with self.subTest(unusual=unusual):
+                self.assertEqual(route(0, **self.clean_followup(**unusual)), "followup_clear_gate")
+
+    def test_approving_is_the_merge_decision(self):
         self.assertEqual(self.route("post_approval", {"ok": True},
                                     workflow={"input": {"merge": True}}), "merge_readiness")
         self.assertEqual(self.route("post_approval", {"ok": True},
                                     workflow={"input": {"merge": False}}), "cleanup")
         self.assertEqual(self.route("post_approval", {"ok": False}), "cleanup")
-        self.assertEqual(self.route("merge_readiness", {"ok": True, "can_merge": True}), "merge_gate")
+        self.assertEqual(self.route("merge_readiness", {"ok": True, "can_merge": True}), "merge_pr")
         self.assertEqual(self.route("merge_readiness", {"ok": True, "can_merge": False}), "merge_blocked_gate")
         self.assertEqual(self.route("merge_readiness", {"ok": False}), "merge_blocked_gate")
+        self.assertNotIn("merge_gate", self.agents)
         merge_sources = [
             agent["name"] for agent in self.agents.values()
             if any(route.get("to", route.get("route")) == "merge_pr"
                    for route in agent.get("routes", []) + agent.get("options", []))
         ]
-        self.assertEqual(merge_sources, ["merge_gate"])
+        self.assertEqual(merge_sources, ["merge_readiness"])
+        recheck = next(o for o in self.agents["merge_blocked_gate"]["options"] if o["value"] == "recheck")
+        self.assertEqual(recheck["route"], "merge_readiness")
         self.assertIn("{{ pr_worktree.output.head_sha }}", self.agents["merge_pr"]["args"])
 
     def test_preflight_inputs_are_available_at_execution(self):

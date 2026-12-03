@@ -38,7 +38,8 @@
 #   cleanup (script)         remove the worktree and its branch
 #     ↓
 #   $end
-#   review_clear_gate offers approval when no findings remain; LGTM leads to a separate merge gate.
+#   review_clear_gate offers approval when no findings remain; approving also
+#   squash-merges once a fresh readiness check passes.
 #
 # The follow-up path — taken when `prior_review` finds your earlier comments:
 #
@@ -73,6 +74,13 @@
 #   triage. It offers the approval, a note you write yourself, and the escape
 #   hatch back to a full first-pass review.
 #
+#   When every point landed, nothing new or failing turned up, and nothing
+#   needs a second look (the PR is open, not a draft and not yours, every
+#   earlier comment was read, the threads could be read, and gh is the account
+#   that reviewed it), `auto_approval` skips that gate: the fixed threads are
+#   confirmed, the approval is posted, and the PR is squash-merged once
+#   readiness passes. `auto_approve=false` asks instead.
+#
 # The second visit
 #   A pull request you have already reviewed is not a pull request you have
 #   not. Running the concept and code passes again re-derives the points you
@@ -103,7 +111,9 @@
 #   already ignored. If you want fresh findings, `followup_clear_gate` routes
 #   you into the full review.
 #
-#   Approval and merging require separate decisions, with fresh readiness shown after approval.
+#   Approving is the merge decision: after the approval posts, a fresh readiness
+#   check squash-merges the reviewed head, or shows the blockers and lets you
+#   recheck. `merge=false` approves without merging.
 #
 #   Reconciliation requires explicit duplicate-source accounting for legacy summaries.
 #   Unexamined legacy sources stop; omitted verified code findings reach triage as unclear.
@@ -229,7 +239,7 @@
 
 workflow:
   name: pr-review
-  description: Reviews open pull requests for repository fit and implementation quality in isolated worktrees. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded.
+  description: Reviews open pull requests for repository fit and implementation quality in isolated worktrees. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded.
   version: "1.4.0"
   entry_point: bootstrap
 
@@ -255,7 +265,12 @@ workflow:
       type: boolean
       required: false
       default: true
-      description: Offer the separate human-confirmed merge flow after approval. False ends after publication and cleanup, without merge-readiness checks or merge gates.
+      description: Squash-merge after an approval once a fresh readiness check passes. False ends after publication and cleanup, without merge-readiness checks or merging.
+    auto_approve:
+      type: boolean
+      required: false
+      default: true
+      description: On a follow-up where every earlier point was addressed and nothing new or failing turned up, approve (and merge, when `merge` is on) without asking. Anything unusual, such as a draft, your own PR, unreadable threads or comments from another gh account, still asks.
 
   context:
     mode: explicit
@@ -1066,12 +1081,13 @@ agents:
 
       Approving posts a short LGTM with thanks tailored to this contribution.
       {% if workflow.input.merge %}
-      Afterwards, a separate gate shows current merge readiness and asks whether to merge.
+      It then squash-merges the PR at the reviewed head and deletes its branch once a fresh
+      readiness check passes; if something blocks the merge, you are shown what.
       {% else %}
       Merging is disabled for this run; approval is followed by cleanup and completion.
       {% endif %}
     options:
-      - label: Approve with a personal thank-you
+      - label: Approve and merge, with a personal thank-you
         value: approve
         route: approval_writer
       - label: Post nothing
@@ -1560,9 +1576,28 @@ agents:
     routes:
       - to: cleanup
         when: "{{ not output.ok }}"
+      # Everything landed and nothing needs a human's eye: approve without asking.
+      - to: auto_approval
+        when: >-
+          {{ output.question_count == 0 and workflow.input.auto_approve
+             and pr_resolver.output.state == 'OPEN' and not pr_resolver.output.is_draft
+             and (pr_resolver.output.author | lower) != (pr_resolver.output.gh_user | lower)
+             and not prior_review.output.items_dropped and not prior_review.output.other_login_items
+             and not prior_review.output.thread_error }}
       - to: followup_clear_gate
         when: "{{ output.question_count == 0 }}"
       - to: followup_triage
+
+  - name: auto_approval
+    type: set
+    description: Records that every earlier point was addressed, so the follow-up approves (and merges) without a gate
+    input:
+      - build_followup_questions.output.addressed_count
+      - build_followup_questions.output.obsolete_count
+    values:
+      summary: "Every earlier point is addressed ({{ build_followup_questions.output.addressed_count }} fixed{% if build_followup_questions.output.obsolete_count %}, {{ build_followup_questions.output.obsolete_count }} moot{% endif %}), CI is clean and nothing new turned up, so the follow-up approved automatically."
+    routes:
+      - to: confirm_threads_approve
 
   - name: followup_triage
     type: questions
@@ -1701,8 +1736,9 @@ agents:
       without them.
 
       {% if workflow.input.merge %}
-      After approval is posted, a separate gate shows current merge readiness
-      and asks whether to squash-merge. Approval alone never merges.
+      After approval is posted, the PR is squash-merged at the reviewed head and
+      its branch deleted once a fresh readiness check passes; if something blocks
+      the merge, you are shown what.
       {% else %}
       Merging is disabled for this run; approval is followed by cleanup and completion.
       {% endif %}
@@ -1711,7 +1747,7 @@ agents:
       follow-up rather than as a first review, with inline comments wherever
       the diff allows.
     options:
-      - label: Approve with a personal thank-you
+      - label: Approve and merge, with a personal thank-you
         value: approve
         route: confirm_threads_approve
       - label: Post the points you kept as a review
@@ -1902,8 +1938,9 @@ agents:
       Approving posts a short LGTM with thanks tailored to this contribution.
 
       {% if workflow.input.merge %}
-      After approval is posted, a separate gate shows current merge readiness
-      and asks whether to squash-merge. Approval alone never merges.
+      After approval is posted, the PR is squash-merged at the reviewed head and
+      its branch deleted once a fresh readiness check passes; if something blocks
+      the merge, you are shown what.
       {% else %}
       Merging is disabled for this run; approval is followed by cleanup and completion.
       {% endif %}
@@ -1918,7 +1955,7 @@ agents:
       costs a full review and it posts a second, separate review to the pull
       request.
     options:
-      - label: Approve with a personal thank-you
+      - label: Approve and merge, with a personal thank-you
         value: approve
         route: confirm_threads_approve
       - label: Comment with a note I write
@@ -2299,37 +2336,8 @@ agents:
     routes:
       - to: merge_blocked_gate
         when: "{{ not output.ok or not output.can_merge }}"
-      - to: merge_gate
-
-  - name: merge_gate
-    type: human_gate
-    description: Asks separately whether to merge after approval and a fresh readiness check
-    input:
-      - pr_resolver.output.pr_url
-      - post_approval.output.review_url
-      - pr_worktree.output.head_sha
-      - merge_readiness.output.summary
-      - merge_readiness.output.issues
-    prompt: |
-      ## LGTM posted. Would you like to merge?
-
-      {{ post_approval.output.review_url }}
-
-      {{ merge_readiness.output.summary }}
-      {% for issue in merge_readiness.output.issues %}
-      - {{ issue }}
-      {% endfor %}
-
-      Squash-merge {{ pr_resolver.output.pr_url }} at reviewed head
-      `{{ pr_worktree.output.head_sha }}` and delete its source branch?
-      Readiness is checked again before merging; no checks or protections are bypassed.
-    options:
-      - label: Squash-merge the approved PR
-        value: merge
-        route: merge_pr
-      - label: Leave it approved without merging
-        value: stop
-        route: cleanup
+      # Approving was the decision to merge, so a clean readiness check merges.
+      - to: merge_pr
 
   - name: merge_blocked_gate
     type: human_gate
@@ -2354,12 +2362,12 @@ agents:
       **Readiness error:** {{ merge_readiness.output.error }}
       {% endif %}
 
-      Would you like to merge once these issues are resolved? Resolve conflicts,
-      failing or pending checks, or repository requirements on
-      {{ pr_resolver.output.pr_url }}, then recheck to reach the merge decision.
-      If the head changed, start a new review instead. Nothing merges from this gate.
+      Resolve conflicts, failing or pending checks, or repository requirements on
+      {{ pr_resolver.output.pr_url }}, then recheck: once nothing blocks it, the
+      PR is squash-merged at the reviewed head (no checks or protections are
+      bypassed). If the head changed, start a new review instead.
     options:
-      - label: Recheck readiness
+      - label: Recheck readiness and merge if ready
         value: recheck
         route: merge_readiness
       - label: Leave it approved without merging
@@ -2367,7 +2375,7 @@ agents:
         route: cleanup
 
   - name: merge_pr
-    description: Rechecks readiness and squash-merges only the approved head, deleting the source branch
+    description: Rechecks readiness and squash-merges only the approved head, deleting the source branch; approving was the decision to merge
     type: script
     command: python3
     timeout: 300
@@ -2552,6 +2560,7 @@ agents:
       - apply_followup_triage.output.dropped_count?
       - apply_followup_triage.output.reclassified_count?
       - post_approval.output.review_url?
+      - auto_approval.output.summary?
       - post_note.output.review_url?
       - merge_pr.output.merged?
       - merge_pr.output.queued?
@@ -2568,7 +2577,7 @@ agents:
       - confirm_threads_approve.output.error?
       - confirm_threads_note.output.error?
       - cleanup_report.output.summary
-    reason: "{% if post_approval is defined %}Approved #{{ pr_resolver.output.pr_number }}{% if apply_followup_triage is defined and apply_followup_triage.output.approved_count %}, leaving {{ apply_followup_triage.output.approved_count }} finding{{ 's' if apply_followup_triage.output.approved_count != 1 else '' }} from this follow-up pass unraised{% endif %}.{% if merge_pr is defined %}{% if merge_pr.output.merged %} Squash-merged{% if merge_pr.output.branch_deleted %} and deleted the source branch{% endif %}.{% elif merge_pr.output.queued %} Auto-merge is on, so GitHub will squash it once the required checks pass — it is not merged yet.{% endif %}{% if merge_pr.output.error %} Note: {{ merge_pr.output.error }}{% endif %}{% endif %} {{ post_approval.output.review_url }}{% elif post_note is defined %}Commented on #{{ pr_resolver.output.pr_number }} with your note; no review or CI findings were posted. {{ post_note.output.review_url }}{% else %}Posted {{ post_followup_review.output.posted_count }} findings from this follow-up pass on #{{ pr_resolver.output.pr_number }} ({{ build_followup_questions.output.addressed_count }} earlier points addressed, {{ apply_followup_triage.output.dropped_count }} findings let go{% if apply_followup_triage.output.reclassified_count %}, {{ apply_followup_triage.output.reclassified_count }} reclassified{% endif %} at triage), {{ post_followup_review.output.inline_posted }} anchored inline and {{ post_followup_review.output.body_count }} in the body. {{ post_followup_review.output.review_url }}{% if post_followup_review.output.error %} Note: {{ post_followup_review.output.error }}{% endif %}{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_replies %} {{ post_followup_review.output.thread_replies }} replied on existing threads.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_confirmations %} {{ post_followup_review.output.thread_confirmations }} earlier points confirmed and resolved.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_errors %} Thread problems: {{ post_followup_review.output.thread_errors | join('; ') }}{% endif %}{% if confirm_threads_approve is defined and confirm_threads_approve.output.error %} Thread confirmation problems: {{ confirm_threads_approve.output.error }}{% endif %}{% if confirm_threads_note is defined and confirm_threads_note.output.error %} Thread confirmation problems: {{ confirm_threads_note.output.error }}{% endif %} {{ cleanup_report.output.summary }}"
+    reason: "{% if post_approval is defined %}{% if auto_approval is defined %}{{ auto_approval.output.summary }} {% endif %}Approved #{{ pr_resolver.output.pr_number }}{% if apply_followup_triage is defined and apply_followup_triage.output.approved_count %}, leaving {{ apply_followup_triage.output.approved_count }} finding{{ 's' if apply_followup_triage.output.approved_count != 1 else '' }} from this follow-up pass unraised{% endif %}.{% if merge_pr is defined %}{% if merge_pr.output.merged %} Squash-merged{% if merge_pr.output.branch_deleted %} and deleted the source branch{% endif %}.{% elif merge_pr.output.queued %} Auto-merge is on, so GitHub will squash it once the required checks pass — it is not merged yet.{% endif %}{% if merge_pr.output.error %} Note: {{ merge_pr.output.error }}{% endif %}{% endif %} {{ post_approval.output.review_url }}{% elif post_note is defined %}Commented on #{{ pr_resolver.output.pr_number }} with your note; no review or CI findings were posted. {{ post_note.output.review_url }}{% else %}Posted {{ post_followup_review.output.posted_count }} findings from this follow-up pass on #{{ pr_resolver.output.pr_number }} ({{ build_followup_questions.output.addressed_count }} earlier points addressed, {{ apply_followup_triage.output.dropped_count }} findings let go{% if apply_followup_triage.output.reclassified_count %}, {{ apply_followup_triage.output.reclassified_count }} reclassified{% endif %} at triage), {{ post_followup_review.output.inline_posted }} anchored inline and {{ post_followup_review.output.body_count }} in the body. {{ post_followup_review.output.review_url }}{% if post_followup_review.output.error %} Note: {{ post_followup_review.output.error }}{% endif %}{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_replies %} {{ post_followup_review.output.thread_replies }} replied on existing threads.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_confirmations %} {{ post_followup_review.output.thread_confirmations }} earlier points confirmed and resolved.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_errors %} Thread problems: {{ post_followup_review.output.thread_errors | join('; ') }}{% endif %}{% if confirm_threads_approve is defined and confirm_threads_approve.output.error %} Thread confirmation problems: {{ confirm_threads_approve.output.error }}{% endif %}{% if confirm_threads_note is defined and confirm_threads_note.output.error %} Thread confirmation problems: {{ confirm_threads_note.output.error }}{% endif %} {{ cleanup_report.output.summary }}"
 
   - name: followup_failed
     type: terminate

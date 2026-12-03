@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge the reviewed head after a separate human decision and fresh readiness check.
+"""Merge the reviewed head after an approval and a fresh readiness check.
 
 Usage:
     merge_pr.py <name_with_owner> <pr_number> <method> <auto> <delete_branch> <head_sha>
