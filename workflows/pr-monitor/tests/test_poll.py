@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from poll import evaluate_poll
+from poll import evaluate_poll, poll_delay_seconds
 from state import empty_state
 
 
@@ -456,6 +456,37 @@ class PollStateMachineTests(unittest.TestCase):
         ready = poll_at(moved, T0 + timedelta(minutes=35))
         self.assertEqual([item["reason"] for item in ready["ready_prs"]], ["updated_after_attempt"])
         self.assertEqual(ready["ready_prs"][0]["head_sha"], "sha2")
+
+    def test_missing_push_time_debounces_from_commit_time_not_first_observation(self):
+        state = empty_state("org/repo")
+        state["initialized_at"] = iso(T0 - timedelta(days=1))
+        state["prs"]["70"] = {
+            "number": 70,
+            "observed_head_sha": "sha1",
+            "observed_head_at": iso(T0 - timedelta(hours=6)),
+        }
+        pr = make_pr(
+            70,
+            head_sha="sha2",
+            pushed_at=T0 - timedelta(hours=2),
+            reviews=[make_review("me", "COMMENTED", T0 - timedelta(hours=5), "sha1")],
+        )
+        pr["commits"]["nodes"][0]["commit"]["pushedDate"] = None
+
+        # The monitor first sees sha2 now (e.g. after a pause), but it landed two hours ago
+        res = evaluate_poll(
+            open_prs=[pr], state=state, config=base_config(),
+            running_by_id={}, running_by_pid={}, completed_by_id={}, now=T0,
+        )
+        self.assertEqual([item["activity_at"] for item in res["ready_prs"]], [iso(T0 - timedelta(hours=2))])
+
+    def test_poll_delay_waits_out_interval_only_within_a_session(self):
+        state = {"last_poll_session_id": "s1", "last_poll_at": iso(T0 - timedelta(seconds=60))}
+        self.assertEqual(poll_delay_seconds(state, "s1", 300, T0), 240)
+        self.assertEqual(poll_delay_seconds(state, "s2", 300, T0), 0)
+        self.assertEqual(poll_delay_seconds(state, "s1", 300, T0 + timedelta(minutes=10)), 0)
+        # A clock that moved backwards never stretches the wait past one interval
+        self.assertEqual(poll_delay_seconds(state, "s1", 300, T0 - timedelta(hours=1)), 300)
 
     def test_max_concurrent_reviews_caps_fifo_and_prunes_closed_prs(self):
         state = empty_state("org/repo")

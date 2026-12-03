@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from durations import format_duration
 from github_auth import PREFLIGHT_ERROR_VARIABLE, is_auth_failure
@@ -162,6 +163,20 @@ def clamp_iso(value: str, now: datetime) -> datetime:
     if dt is None or dt > now:
         return now
     return dt
+
+
+def head_landed_at(sig: dict, *, after: datetime | None, now: datetime) -> datetime | None:
+    """Return when the head commit landed: GitHub's push time, else its committer time.
+
+    GitHub often leaves pushedDate null. Falling back straight to the monitor's own
+    first observation would restart the debounce whenever the monitor was paused or
+    restarted, so the committer time is tried first when it postdates ``after``.
+    """
+    for key in ("head_pushed_at", "head_committed_at"):
+        landed = parse_iso(sig.get(key))
+        if landed is not None and landed <= now and (after is None or landed > after):
+            return landed
+    return None
 
 
 def is_bot_actor(actor: object) -> bool:
@@ -719,13 +734,10 @@ def evaluate_poll(
                     commit_changed = True
             if commit_changed:
                 update_reasons.append("new_commits")
-                pushed_dt = parse_iso(sig["head_pushed_at"])
+                pushed_dt = head_landed_at(sig, after=last_interaction_dt, now=now)
                 prev_obs_dt = parse_iso(prev_observed_at)
-                if (
-                    pushed_dt is not None
-                    and pushed_dt <= now
-                    and (last_interaction_dt is None or pushed_dt > last_interaction_dt)
-                    and (prev_obs_dt is None or prev_observed_sha == head_sha or pushed_dt >= prev_obs_dt)
+                if pushed_dt is not None and (
+                    prev_obs_dt is None or prev_observed_sha == head_sha or pushed_dt >= prev_obs_dt
                 ):
                     commit_activity = to_iso(pushed_dt)
                 else:
@@ -848,8 +860,8 @@ def evaluate_poll(
                 entry["debounce_since"] = ""
                 prs_map[pr_key] = entry
                 continue
-            pushed_dt = parse_iso(sig["head_pushed_at"])
-            if pushed_dt is not None and pushed_dt <= now:
+            pushed_dt = head_landed_at(sig, after=parse_iso(entry.get("last_spawned_at")), now=now)
+            if pushed_dt is not None:
                 anchor_iso = to_iso(pushed_dt)
             else:
                 anchor_iso = str(entry.get("observed_head_at") or now_iso)
@@ -973,6 +985,26 @@ def evaluate_poll(
     }
 
 
+def poll_delay_seconds(state: dict, session_id: str, interval_s: int, now: datetime) -> float:
+    """Seconds left in the poll interval since this session's previous poll finished.
+
+    Waiting here rather than in a separate wait step makes each idle cycle a single
+    Conductor iteration, doubling how long the monitor runs before max_iterations.
+    The first poll of a session (startup, or retry after the authentication gate) never waits.
+    """
+    if interval_s <= 0 or not session_id or state.get("last_poll_session_id") != session_id:
+        return 0.0
+    last = parse_iso(state.get("last_poll_at"))
+    if last is None:
+        return 0.0
+    return max(0.0, min(float(interval_s), interval_s - (now - last).total_seconds()))
+
+
+def mark_poll_finished(state: dict, session_id: str) -> None:
+    state["last_poll_session_id"] = session_id
+    state["last_poll_at"] = to_iso(utc_now())
+
+
 def emit(payload: dict[str, object]) -> None:
     print(json.dumps(payload))
     sys.exit(0)
@@ -1000,6 +1032,14 @@ def main() -> None:
             "wait_reason": "Invalid poll configuration.",
         })
 
+    session_id = str(config.get("session_id") or "")
+    delay = poll_delay_seconds(
+        load_state(state_path, name_with_owner), session_id,
+        int(config.get("poll_interval_seconds") or 0), utc_now(),
+    )
+    if delay > 0:
+        time.sleep(delay)
+
     try:
         preflight_error = os.environ.get(PREFLIGHT_ERROR_VARIABLE)
         if preflight_error:
@@ -1016,6 +1056,7 @@ def main() -> None:
                 running_by_pid=running_by_pid,
                 completed_by_id=completed_by_id,
             )
+            mark_poll_finished(state, session_id)
             save_state(state_path, state)
         emit(result)
     except PollError as exc:
@@ -1039,6 +1080,7 @@ def main() -> None:
             state = load_state(state_path, name_with_owner)
             consecutive = int(state.get("consecutive_errors") or 0) + 1
             state["consecutive_errors"] = consecutive
+            mark_poll_finished(state, session_id)
             save_state(state_path, state)
         wait_msg = (
             f"Transient GitHub error ({consecutive}/{MAX_CONSECUTIVE_ERRORS}): "

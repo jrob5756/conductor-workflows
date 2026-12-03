@@ -16,13 +16,14 @@
 #     ↓                         verify conductor/gh CLIs, validate inputs
 #   authentication_gate ───────→ only when no writable GitHub account works
 #     ↓
-#   poll (script, pinned auth)  fetch open PRs via GraphQL, reconcile live
-#     │                         pr-review runs, evaluate filters & debounce
+#   poll (script, pinned auth)  wait out the rest of poll_interval (not on a
+#     │                         session's first poll), fetch open PRs via GraphQL,
+#     │                         reconcile live pr-review runs, evaluate debounce
 #     ├── auth_error ──────────→ authentication_gate
 #     ├── 5 consecutive errors → poll_failed (terminate)
 #     ├── should_stop ─────────→ $end (when max_polls reached & nothing ready)
-#     ├── ready_prs > 0 ───────→ spawn (script) ──→ should_stop ? $end : wait
-#     └── otherwise ───────────→ wait_next_poll (wait) ──→ poll
+#     ├── ready_prs > 0 ───────→ spawn (script) ──→ should_stop ? $end : poll
+#     └── otherwise ───────────→ poll
 #
 # Why detached `--web-bg` runs instead of inline sub-workflows:
 #   `pr-review` is human-gated (concept gate, triage questions, publish gate,
@@ -33,9 +34,9 @@
 # Persistence & iteration limits:
 #   State (baselined PRs, debounce timestamps, active runs, spawn history) is
 #   persisted outside the git checkout (~/.conductor/pr-monitor/<repo>.json).
-#   Because Conductor caps `limits.max_iterations` at 500, each idle
-#   poll+wait cycle uses 2 iterations (~20h at 5m, ~41h at 10m) before
-#   Conductor's built-in iteration gate lets you extend the run. Restarting
+#   Because Conductor caps `limits.max_iterations` at 500, poll waits for the
+#   interval itself so each idle cycle uses 1 iteration (~41h at 5m, ~83h at
+#   10m) before Conductor's built-in iteration gate lets you extend the run. Restarting
 #   `pr-monitor` resumes seamlessly from the saved state file.
 #
 # Usage:
@@ -203,10 +204,12 @@ agents:
     reason: "{{ poll.output.error if (poll is defined and poll.output and poll.output.error) else bootstrap.output.error }}"
 
   - name: poll
-    description: Fetches open pull requests, reconciles live pr-review runs, evaluates debounce timers, and selects ready PRs
+    description: Waits for poll_interval, fetches open pull requests, reconciles live pr-review runs, evaluates debounce timers, and selects ready PRs
     type: script
     command: python3
-    timeout: 120
+    # Covers the in-script wait (poll_interval, at most 24h) plus the poll itself;
+    # every gh/conductor call inside poll.py carries its own timeout.
+    timeout: 87000
     input:
       - bootstrap.output.host
       - bootstrap.output.gh_user
@@ -219,6 +222,7 @@ agents:
       - bootstrap.output.new_pr_buffer_seconds
       - bootstrap.output.max_concurrent_reviews
       - bootstrap.output.max_polls
+      - bootstrap.output.poll_interval_seconds
       - workflow.input.catch_up
       - workflow.input.include_bots
       - workflow.input.include_own_prs
@@ -240,6 +244,7 @@ agents:
         "new_pr_buffer_seconds": bootstrap.output.new_pr_buffer_seconds,
         "max_concurrent_reviews": bootstrap.output.max_concurrent_reviews,
         "max_polls": bootstrap.output.max_polls,
+        "poll_interval_seconds": bootstrap.output.poll_interval_seconds,
         "catch_up": workflow.input.catch_up,
         "include_bots": workflow.input.include_bots,
         "include_own_prs": workflow.input.include_own_prs,
@@ -255,7 +260,7 @@ agents:
         when: "{{ output.ok and (output.ready_prs | default([]) | length) > 0 }}"
       - to: $end
         when: "{{ output.should_stop | default(false) }}"
-      - to: wait_next_poll
+      - to: poll
 
   - name: spawn
     description: Spawns detached background pr-review workflows for ready pull requests
@@ -293,19 +298,6 @@ agents:
     routes:
       - to: $end
         when: "{{ output.should_stop | default(false) }}"
-      - to: wait_next_poll
-
-  - name: wait_next_poll
-    description: Waits for poll_interval before polling GitHub again
-    type: wait
-    duration: "{{ workflow.input.poll_interval }}"
-    reason: "{% if spawn is defined and spawn.output and (poll.output.ready_prs | default([]) | length) > 0 %}{{ spawn.output.wait_reason }}{% else %}{{ poll.output.wait_reason }}{% endif %}"
-    input:
-      - workflow.input.poll_interval
-      - poll.output.wait_reason
-      - poll.output.ready_prs
-      - spawn.output?
-    routes:
       - to: poll
 
   - name: poll_failed

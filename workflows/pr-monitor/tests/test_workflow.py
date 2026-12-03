@@ -36,7 +36,7 @@ class WorkflowRoutingTests(unittest.TestCase):
         )
         self.assertEqual(
             self.route("poll", {"ok": False, "auth_error": False, "consecutive_errors": 1}),
-            "wait_next_poll",
+            "poll",
         )
         self.assertEqual(
             self.route("poll", {"ok": False, "auth_error": False, "consecutive_errors": 5}),
@@ -57,14 +57,15 @@ class WorkflowRoutingTests(unittest.TestCase):
         )
         self.assertEqual(
             self.route("poll", {"ok": True, "auth_error": False, "ready_prs": [], "should_stop": False}),
-            "wait_next_poll",
+            "poll",
         )
 
-    def test_spawn_and_wait_routes(self):
-        self.assertEqual(self.route("spawn", {"ok": True, "should_stop": False}), "wait_next_poll")
+    def test_spawn_routes_back_to_poll_which_waits_in_script(self):
+        self.assertEqual(self.route("spawn", {"ok": True, "should_stop": False}), "poll")
         self.assertEqual(self.route("spawn", {"ok": True, "should_stop": True}), "$end")
-        self.assertEqual(self.agents["wait_next_poll"]["type"], "wait")
-        self.assertEqual([r["to"] for r in self.agents["wait_next_poll"]["routes"]], ["poll"])
+        self.assertNotIn("wait", {agent.get("type") for agent in self.agents.values()})
+        self.assertIn('"poll_interval_seconds": bootstrap.output.poll_interval_seconds', self.agents["poll"]["stdin"])
+        self.assertGreater(self.agents["poll"]["timeout"], 86400)
 
     def test_poll_uses_pinned_github_identity_and_spawn_does_not_leak_tokens(self):
         self.assertEqual(
