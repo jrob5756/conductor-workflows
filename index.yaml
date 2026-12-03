@@ -5,8 +5,11 @@ workflows:
   pr-review:
     description: "Reviews open pull requests for repository fit and implementation quality in isolated worktrees. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded."
     path: workflows/pr-review/workflow.yaml
+  run-issue:
+    description: "Analyzes one problem run-monitor found in a local Conductor run, from redacted evidence only, and drafts a generic issue for an engine bug (microsoft/conductor) or a bug in this registry's workflows. A leak check blocks personal or local data and a human gate decides whether it is filed. run-monitor launches one per case in the background"
+    path: workflows/run-monitor/issue.yaml
   run-monitor:
-    description: "Watches local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. New problems are fingerprinted, redacted and analyzed by an agent that drafts a generic issue for engine bugs (microsoft/conductor) or bugs in this registry's workflows; a leak check blocks personal or local data and a human approves every issue before it is filed."
+    description: "Watches local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. New problems are fingerprinted and redacted; a decision model closes clear environment problems and noise, and every other case goes to a detached run-issue run that drafts a privacy-safe issue and waits at its own gate, so the monitor never stops watching"
     path: workflows/run-monitor/workflow.yaml
   sdd-design:
     description: "Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan)"

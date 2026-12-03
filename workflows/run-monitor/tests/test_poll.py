@@ -135,3 +135,73 @@ class SupervisorHandOffTests(unittest.TestCase):
     def test_backlog_is_reported_as_degraded_health(self):
         self.assertEqual(poll.health(3)["status"], "ok")
         self.assertEqual(poll.health(poll.BACKLOG_WARNING + 1)["status"], "degraded")
+
+
+class IssueRunTests(unittest.TestCase):
+    def test_lost_issue_runs_are_requeued_once_then_parked(self):
+        from datetime import timedelta
+        from common import to_iso, utc_now
+
+        now = utc_now()
+        old = to_iso(now - timedelta(hours=1))
+        state = empty_state()
+        state["signatures"] = {
+            "live": {"status": "analyzing", "run_id": "aaa", "spawned_at": old, "spawns": 1},
+            "lost": {"status": "analyzing", "run_id": "bbb", "spawned_at": old, "spawns": 1},
+            "lost_twice": {"status": "analyzing", "run_id": "ccc", "spawned_at": old, "spawns": 2},
+            "launching": {"status": "analyzing", "spawned_at": to_iso(now)},
+            "filed": {"status": "filed"},
+        }
+        open_runs, notes = poll.reconcile_issue_runs(state, now, alive=lambda run_id: run_id == "aaa")
+        self.assertEqual(open_runs, 2)
+        self.assertEqual(state["queue"], ["lost"])
+        self.assertEqual(state["signatures"]["lost_twice"]["status"], "error")
+        self.assertEqual(len(notes), 2)
+
+    def test_decision_model_closes_only_confident_non_bugs(self):
+        import dispatch
+
+        public, private = {"public": True}, {"public": False}
+        verdict = lambda v, p: {"verdict": v, "probability": p, "model": "dm"}  # noqa: E731
+        self.assertIn("environment", dispatch.closes(public, verdict("environment", 0.9)))
+        self.assertIn("noise", dispatch.closes(public, verdict("noise", 0.99)))
+        self.assertIn("private workflow", dispatch.closes(private, verdict("workflow", 0.9)))
+        self.assertEqual(dispatch.closes(public, verdict("workflow", 0.99)), "")
+        self.assertEqual(dispatch.closes(public, verdict("engine", 0.99)), "")
+        self.assertEqual(dispatch.closes(public, verdict("environment", 0.6)), "")
+        self.assertEqual(dispatch.closes(public, {}), "")
+
+    def test_dispatch_launches_run_issue_up_to_the_cap_and_records_the_run(self):
+        import dispatch
+        import io
+        from contextlib import redirect_stdout
+        from common import load_state, save_state
+
+        class Proc:
+            returncode = 0
+            stdout = "Dashboard: http://127.0.0.1:5000\nrun_id: 0a1b2c3d\n"
+            stderr = ""
+
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state = empty_state()
+            state["queue"] = ["fp1", "fp2"]
+            state["signatures"] = {fp: {"status": "queued", "count": 1, "occurrences": [{}]} for fp in state["queue"]}
+            save_state(state_path, state)
+            cfg = {"state_file": str(state_path), "engine_repo": "o/e", "workflows_repo": "o/w", "max_open_issues": 1,
+                   "issue_workflow": "run-issue", "decision_model": "", "autopilot": False}
+            case = {"kind": "step_failed", "workflow_label": "w", "public": True, "bundle": "b"}
+            out = io.StringIO()
+            with mock.patch.object(dispatch, "read_stdin_json", return_value=cfg), \
+                    mock.patch.object(dispatch, "existing_issue", return_value=""), \
+                    mock.patch.object(dispatch, "build_case", return_value=case), \
+                    redirect_stdout(out), self.assertRaises(SystemExit):
+                dispatch.main(runner=lambda command, **kwargs: calls.append(command) or Proc())
+            result = json.loads(out.getvalue())
+            saved = load_state(state_path)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("fingerprint=fp1", calls[0])
+        self.assertEqual((saved["signatures"]["fp1"]["status"], saved["signatures"]["fp1"]["run_id"]), ("analyzing", "0a1b2c3d"))
+        self.assertEqual(saved["queue"], ["fp2"])
+        self.assertEqual((result["open_issues"], result["queued"]), (1, 1))

@@ -102,6 +102,13 @@ def public_workflows(workflow_dir: str) -> tuple[str, dict[str, str]]:
     return str(root), found
 
 
+def resolve_issue_workflow(override: str, workflow_dir: str) -> str:
+    if override.strip():
+        return override.strip()
+    sibling = Path(workflow_dir).resolve() / "issue.yaml" if workflow_dir else None
+    return str(sibling) if sibling and sibling.is_file() else "run-issue"
+
+
 def main(argv: list[str]) -> None:
     try:
         workflow_dir = argv[0] if argv else ""
@@ -114,6 +121,7 @@ def main(argv: list[str]) -> None:
         min_cost = non_negative(cfg.get("min_outlier_cost", 1), "min_outlier_cost", integer=False)
         baseline_samples = non_negative(cfg.get("baseline_samples", 5), "baseline_samples")
         max_polls = non_negative(cfg.get("max_polls", 0), "max_polls")
+        max_open_issues = non_negative(cfg.get("max_open_issues", 3), "max_open_issues")
         ignore = cfg.get("ignore_workflows") or []
         if not isinstance(ignore, list) or not all(isinstance(x, str) for x in ignore):
             raise ValueError("ignore_workflows must be a list of workflow names.")
@@ -177,6 +185,8 @@ def main(argv: list[str]) -> None:
             "min_outlier_cost": min_cost,
             "baseline_samples": baseline_samples,
             "max_polls": max_polls,
+            "max_open_issues": max_open_issues,
+            "issue_workflow": resolve_issue_workflow(str(cfg.get("issue_workflow") or ""), workflow_dir),
             "ignore_workflows": ignore,
             "summary": " ".join([f"Watching {log_dir} for Conductor runs; filing as {login}.", *notices]),
         })

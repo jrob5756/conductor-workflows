@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Take the next queued problem and build the redacted evidence the analyst will see.
+"""Build the redacted evidence the analyst will see for a queued problem.
 
-Problems already filed on GitHub (found by fingerprint) are closed here
-without spending a token. Everything in the bundle passes through the
+Used by dispatch (in run-monitor) to write the case files a run-issue run
+picks up. Everything in the bundle passes through the
 Redactor; tool arguments and results, prompts, messages, reasoning and step
 outputs never enter it at all. The original values the Redactor removed are
 kept in a private file beside the case for the leak check.
@@ -19,17 +19,7 @@ import socket
 import subprocess
 import tempfile
 
-from common import (
-    case_dir,
-    emit,
-    load_state,
-    read_stdin_json,
-    save_state,
-    state_lock,
-    to_iso,
-    utc_now,
-    write_private,
-)
+from common import case_dir, utc_now, write_private
 from detect import RunLog, parse_log
 from redact import Redactor
 
@@ -302,81 +292,38 @@ def next_case(state: dict) -> tuple[str, dict] | tuple[None, None]:
     return None, None
 
 
-def main() -> None:
-    cfg = read_stdin_json()
+def build_case(cfg: dict, fp: str, sig: dict) -> dict:
+    """Write the case files (redacted bundle, removed values, case.json) and return case.json's content.
+
+    case.json carries everything a run-issue run needs to pick the case up on its own.
+    """
     state_path = Path(str(cfg["state_file"]))
     repos = [cfg["engine_repo"], cfg["workflows_repo"]]
     public_map: dict = cfg.get("public_workflows") or {}
-    closed: list[str] = []
-    while True:
-        with state_lock(state_path):
-            state = load_state(state_path)
-            fp, sig = next_case(state)
-            if fp:
-                sig["status"] = "analyzing"
-            save_state(state_path, state)
-        if not fp:
-            emit({"ok": True, "has_case": False, "queued": 0,
-                  "summary": "No queued problems." + (f" Already filed: {', '.join(closed)}." if closed else "")})
-
-        url = existing_issue(fp, repos)
-        if url:
-            with state_lock(state_path):
-                state = load_state(state_path)
-                state["signatures"][fp].update(status="filed", issue_url=url)
-                state["history"].append({"at": to_iso(utc_now()), "fingerprint": fp, "outcome": "already_filed",
-                                         "issue_url": url})
-                save_state(state_path, state)
-            closed.append(url)
-            continue
-        break
-
-    try:
-        occ = sig["occurrences"][-1]
-        log_path = Path(cfg["log_dir"]) / occ["run_key"]
-        run = parse_log(log_path) if log_path.is_file() else None
-        start = first_event_data(log_path) if run else {}
-        public_path = public_map.get(occ["workflow"], "")
-        redactor = Redactor(
-            personal_literals(start, public=bool(public_path), step_names=list(run.step_types) if run else []),
-            allowed_repos=repos, engine_dir=cfg.get("engine_dir", ""),
-            public_dirs=[str(Path(p).parent) for p in public_map.values()],
-        )
-        bundle = build_bundle(fp, sig, occ, run, start, cfg, redactor, public_path)
-        case_id = f"{fp}-{utc_now().strftime('%Y%m%d%H%M%S')}"
-        folder = case_dir(state_path, fp)
-        write_private(folder / "bundle.md", bundle)
-        write_private(folder / "removed.json", json.dumps(redactor.removed, indent=2))
-        write_private(folder / "case.json", json.dumps({
-            "case_id": case_id, "fingerprint": fp, "public": bool(public_path), "attempts": 0,
-            "workflow": occ["workflow"],
-        }, indent=2))
-        with state_lock(state_path):
-            remaining = len(load_state(state_path)["queue"])
-        emit({
-            "ok": True,
-            "has_case": True,
-            "case_id": case_id,
-            "fingerprint": fp,
-            "kind": occ["kind"],
-            "public_workflow": bool(public_path),
-            "workflow_label": occ["workflow"] if public_path else "a private workflow",
-            "workflow_path": public_path,
-            "occurrences": int(sig.get("count") or 1),
-            "bundle": bundle,
-            "queued": remaining,
-            "summary": f"Analyzing {occ['kind']} in {occ['workflow'] if public_path else 'a private workflow'} "
-                       f"({fp}, seen {sig.get('count', 1)}×); {remaining} more queued.",
-        })
-    except Exception as exc:  # noqa: BLE001 - park the case and keep monitoring
-        with state_lock(state_path):
-            state = load_state(state_path)
-            state["signatures"][fp].update(status="error", error=f"{type(exc).__name__}: {exc}")
-            save_state(state_path, state)
-        emit({"ok": False, "has_case": False, "queued": 0,
-              "error": f"Could not prepare {fp}: {type(exc).__name__}: {exc}",
-              "summary": f"Could not prepare {fp}; it is retried when it recurs."})
-
-
-if __name__ == "__main__":
-    main()
+    occ = sig["occurrences"][-1]
+    log_path = Path(cfg["log_dir"]) / occ["run_key"]
+    run = parse_log(log_path) if log_path.is_file() else None
+    start = first_event_data(log_path) if run else {}
+    public_path = public_map.get(occ["workflow"], "")
+    redactor = Redactor(
+        personal_literals(start, public=bool(public_path), step_names=list(run.step_types) if run else []),
+        allowed_repos=repos, engine_dir=cfg.get("engine_dir", ""),
+        public_dirs=[str(Path(p).parent) for p in public_map.values()],
+    )
+    bundle = build_bundle(fp, sig, occ, run, start, cfg, redactor, public_path)
+    case = {
+        "case_id": f"{fp}-{utc_now().strftime('%Y%m%d%H%M%S')}",
+        "fingerprint": fp,
+        "public": bool(public_path),
+        "attempts": 0,
+        "workflow": occ["workflow"],
+        "kind": occ["kind"],
+        "workflow_label": occ["workflow"] if public_path else "a private workflow",
+        "workflow_path": public_path,
+        "occurrences": int(sig.get("count") or 1),
+    }
+    folder = case_dir(state_path, fp)
+    write_private(folder / "bundle.md", bundle)
+    write_private(folder / "removed.json", json.dumps(redactor.removed, indent=2))
+    write_private(folder / "case.json", json.dumps(case, indent=2))
+    return {**case, "bundle": bundle}

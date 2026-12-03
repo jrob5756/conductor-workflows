@@ -188,3 +188,29 @@ def state_lock(path: Path) -> Iterator[None]:
 
 def case_dir(state_path: Path, fingerprint: str) -> Path:
     return state_path.parent / "cases" / fingerprint
+
+
+def pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def run_alive(run_id: str) -> bool:
+    """Is this background run still in Conductor's run registry with a live process?"""
+    if not run_id:
+        return False
+    try:
+        record = json.loads((Path.home() / ".conductor" / "runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(record, dict) and pid_alive(record.get("pid"))
+

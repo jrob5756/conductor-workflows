@@ -19,7 +19,9 @@ from common import (
     emit,
     load_state,
     parse_iso,
+    pid_alive,
     read_stdin_json,
+    run_alive,
     save_state,
     state_lock,
     to_iso,
@@ -39,24 +41,14 @@ from detect import (
 
 ABANDON_AFTER_SECONDS = 7 * 86400
 BACKLOG_WARNING = 20
+# A run-issue run gets this long to register before a missing run counts as lost.
+LAUNCH_GRACE_SECONDS = 180
+# Cases whose run-issue run ended without a decision this many times are parked.
+MAX_ISSUE_RUNS = 2
 MAX_OCCURRENCES = 5
 # Statuses that a recurrence puts back in the queue. Everything else (queued,
 # analyzing, filed, dismissed, muted, blocked) only bumps the counter.
 REQUEUE_ON_RECURRENCE = ("new", "skipped", "error")
-
-
-def pid_alive(pid: object) -> bool:
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
 
 
 def registered_runs() -> dict[str, int]:
@@ -175,6 +167,30 @@ def summarize(found: list[dict], queued: int, polls: int, waiting: int) -> str:
     return f"Poll #{polls}: {len(found)} new occurrence(s) ({detail}); {queued} newly queued, {waiting} waiting."
 
 
+def reconcile_issue_runs(state: dict, now, alive=run_alive) -> tuple[int, list[str]]:
+    """Requeue cases whose run-issue run ended without closing them. Returns (still open, notes)."""
+    open_runs, notes = 0, []
+    for fp, sig in state["signatures"].items():
+        if sig.get("status") != "analyzing":
+            continue
+        started = parse_iso(sig.get("spawned_at"))
+        young = started is not None and (now - started).total_seconds() < LAUNCH_GRACE_SECONDS
+        if young or (sig.get("run_id") and alive(str(sig["run_id"]))):
+            open_runs += 1
+            continue
+        if int(sig.get("spawns") or 0) >= MAX_ISSUE_RUNS:
+            sig.update(status="error", reason=f"run-issue ended {sig.get('spawns')} times without a decision")
+            notes.append(f"{fp} parked: its run-issue run ended without a decision twice")
+        else:
+            sig["status"] = "queued"
+            if fp not in state["queue"]:
+                state["queue"].insert(0, fp)
+            notes.append(f"{fp} requeued: its run-issue run ended without a decision")
+        state["history"].append({"at": to_iso(now), "fingerprint": fp, "outcome": "issue_run_lost",
+                                 "run_id": sig.get("run_id", "")})
+    return open_runs, notes
+
+
 def health(queued: int) -> dict:
     """Degraded when cases pile up faster than they are analyzed."""
     issues = [f"{queued} problems are waiting for analysis"] if queued > BACKLOG_WARNING else []
@@ -193,12 +209,6 @@ def main() -> None:
         new_session = state.get("last_poll_session_id") != session_id
         if new_session:
             state["session_polls"] = 0
-            # Cases left mid-analysis by a stopped session go back to the front of the queue.
-            for fp, sig in state["signatures"].items():
-                if sig.get("status") == "analyzing":
-                    sig["status"] = "queued"
-                    if fp not in state["queue"]:
-                        state["queue"].insert(0, fp)
         if not dry_run:
             save_state(state_path, state)
 
@@ -217,6 +227,8 @@ def main() -> None:
             # A dry run persists nothing, so it inspects existing runs rather than baselining them.
             baseline_only = not state["initialized_at"] and not cfg.get("catch_up") and not dry_run
             found = scan(state, cfg, now=time.time(), baseline_only=baseline_only)
+            # run-issue runs outlive this monitor's session, so they are checked on every poll.
+            open_runs, lost = reconcile_issue_runs(state, utc_now()) if not dry_run else (0, [])
             now_iso = to_iso(utc_now())
             queued, findings = 0, []
             for occ in found:
@@ -234,6 +246,10 @@ def main() -> None:
                 save_state(state_path, state)
         polls = state["session_polls"]
         summary = summarize(found, queued, polls, len(state["queue"]))
+        if open_runs:
+            summary += f" {open_runs} run-issue run(s) open."
+        if lost:
+            summary += " " + "; ".join(lost) + "."
         if baseline_only:
             summary = f"Poll #{polls}: baselined existing runs; only runs from now on are analyzed."
         if dry_run:
@@ -244,6 +260,9 @@ def main() -> None:
             "queued": 0 if dry_run else len(state["queue"]),
             "new_findings": findings,
             "session_polls": polls,
+            "open_issues": open_runs,
+            "dispatch_ready": not dry_run and bool(state["queue"])
+                              and (not int(cfg.get("max_open_issues") or 0) or open_runs < int(cfg["max_open_issues"])),
             "consecutive_errors": 0,
             "health": health(len(state["queue"])),
             "summary": summary,

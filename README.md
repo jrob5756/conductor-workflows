@@ -8,7 +8,8 @@ Public workflow registry for [Conductor](https://github.com/microsoft/conductor)
 |------|-------------|
 | `document-review` | Review-only scoring of a markdown document on technical accuracy and readability, with threshold short-circuit |
 | `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approval and squash-merge require separate decisions; stopped runs remain resumable until explicitly discarded |
-| `run-monitor` | Watch local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. Each new problem is fingerprinted, redacted and analyzed by an agent that drafts a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data, and a human approves every issue before it is filed |
+| `run-issue` | Analyze one problem `run-monitor` found, from redacted evidence only, and draft a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data and a human gate decides whether it is filed. `run-monitor` launches one per case in the background |
+| `run-monitor` | Watch local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. Each new problem is fingerprinted and redacted. A decision model closes clear environment problems and noise, and every other case goes to a detached `run-issue` run that drafts a privacy-safe issue and waits at its own gate, so the monitor keeps watching |
 | `sdd-design` | Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan) |
 | `sdd-plan` | Solution design + implementation plan with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge. Optional `design` input switches it to plan-only mode, consuming an existing design document (e.g. one produced by `sdd-design`) |
 | `sdd-implement` | Implement a plan epic-by-epic in an isolated git worktree, with epic-level and plan-level review. The coder, fixers, and reviewers can ask human questions when the plan or code cannot settle a decision |
@@ -56,8 +57,9 @@ worktree. The run's output reports its `worktree_path` and `branch`.
 `run-monitor` watches the Conductor runs on your machine (typically with
 `--web-bg` or under conductor-service) and turns real problems into GitHub
 issues. Detection is deterministic Python and costs no tokens. An agent runs
-only for a problem nobody has analyzed yet, and you approve every issue before
-it is filed.
+only for a problem nobody has analyzed yet, in a separate `run-issue` run, and
+you approve every issue before it is filed. The monitor itself never waits on a
+model or a gate, so it keeps watching while a draft waits for you.
 
 - **What it detects**: in finished runs, a step that failed the run, MCP
   failures, structured output the engine had to repair, iteration limits the
@@ -71,7 +73,16 @@ it is filed.
   workflow, step, error type and the shape of the message). A recurrence bumps a
   counter instead of reaching the analyst again, and filed issues carry the
   fingerprint so no later run files it twice.
-- **Analysis**: the agent reads only a redacted evidence bundle, plus the
+- **Hand-off**: each queued problem gets its redacted evidence bundle, then a
+  Copilot decision model (`decision_model`, default `microsoft-decision-1-1`,
+  experimental) reads that same bundle. A confident environment problem or noise
+  (or a bug in a private workflow, which is never filed) is closed right there,
+  in under a second and with no chat session. Every other case goes to a
+  detached `run-issue` run, at most `max_open_issues` (default `3`) at once;
+  the rest wait in the queue. A `run-issue` run that ends without a decision
+  (you stopped it, or it crashed) is noticed on the next poll and the case is
+  queued once more. Set `decision_model=""` to send every case to `run-issue`.
+- **Analysis** (in `run-issue`): the agent reads only a redacted evidence bundle, plus the
   installed engine source and, for this registry's own workflows, the workflow
   file. It classifies the problem as an `engine` bug (filed in
   `microsoft/conductor`), a `workflow` bug (filed in
@@ -86,9 +97,9 @@ it is filed.
   bugs are never filed. A leak check then scans each draft for every removed
   value and the same patterns. It asks for a new draft (three at most) and runs
   once more right before filing.
-- **The gate**: shows the target repository, the draft and the evidence. File
-  it, revise it with feedback, skip it (asked again if it recurs), mute it for
-  good, or stop. `autopilot=true` files clean medium- and high-confidence drafts
+- **The gate** (one per `run-issue` run, open on its own dashboard): shows the
+  target repository, the draft and the evidence. File it, revise it with
+  feedback, skip it (asked again if it recurs), or mute it for good. `autopilot=true` files clean medium- and high-confidence drafts
   without asking and skips the rest; leaving it off is strongly recommended.
 - **Supervisor hand-off**: while a supervisor that fixes workflows in place is
   running (one that keeps `~/.conductor/supervisor-monitor/state.json` fresh
