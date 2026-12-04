@@ -155,7 +155,6 @@
 #   - git and gh (GitHub CLI) on PATH, with `gh auth status` passing
 #   - python3 on PATH (used by the bootstrap, worktree_verify, ci_wait and
 #     merge steps)
-#   - The sibling `pr-review` workflow, whose scripts/ci.py ci_wait imports
 #   - The plugins listed above installed from the `jason-tools` marketplace
 
 workflow:
@@ -1277,8 +1276,9 @@ agents:
 
   - name: ci_wait
     description: Waits for CI on the pull request's current head the way pr-review does, and pins the commit that may be merged
-    # A script, not an agent: it reuses pr-review's ci.py (imported from the
-    # sibling workflow, not copied). It reuses passing or running Actions runs,
+    # A script, not an agent: it reuses pr-review's ci.py, kept as an exact copy
+    # in scripts/pr_review/ because a registry fetch downloads only this
+    # workflow's directory (a test fails if it drifts). It reuses passing or running Actions runs,
     # approves fork runs awaiting approval, re-runs a failed run once, then waits
     # up to 30 minutes for every run and every reported or required check on the
     # pinned head. Merging is offered only for that head_sha.

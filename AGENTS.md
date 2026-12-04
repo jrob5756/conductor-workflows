@@ -19,6 +19,7 @@ This is the public workflow registry for [Conductor](https://github.com/microsof
 - Use lowercase, hyphen-separated names for workflow ids (e.g., `sdd-design`).
 - Long-running monitor workflows end in `-monitor` (e.g., `run-monitor`), and so does their folder.
 - Prefer YAML over JSON for workflow definitions.
+- A workflow's files must not read or import anything outside its own directory. A registry fetch downloads only that directory, so a script importing from a sibling workflow works from a clone and fails once installed. Copy shared code in, with a test that fails when the copy drifts (see `workflows/ship/tests/test_pr_review_copies.py`). Sub-workflows referenced by relative path are the exception: Conductor fetches those on demand.
 
 ## Plugins and skills
 
