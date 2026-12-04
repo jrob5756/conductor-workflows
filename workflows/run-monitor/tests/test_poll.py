@@ -272,6 +272,7 @@ class IssueRunTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("fingerprint=fp2", calls[0])
         self.assertIn("fingerprint=fp3", calls[1])
+        self.assertIn("decision_model=dm", calls[0], "run-issue uses the monitor's decision model")
         self.assertEqual(saved["signatures"]["fp1"]["status"], "dismissed")
         self.assertEqual((saved["signatures"]["fp2"]["status"], saved["signatures"]["fp2"]["run_id"]), ("analyzing", "0a1b2c3d"))
         self.assertEqual((saved["queue"], saved["signatures"]["fp4"]["status"]), (["fp4"], "queued"))

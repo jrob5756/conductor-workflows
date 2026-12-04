@@ -57,6 +57,12 @@
 #      generic patterns, reports leaks by kind only, and asks for a new draft.
 #      Three leaky drafts block the case. `file_issue` runs the scan once more
 #      right before `gh issue create`.
+#   On top of that, run-issue's `semantic_check` decision step reads a draft
+#   the scan passed (its title and body only, nothing it was redacted from)
+#   for what patterns miss: a person, an internal project or codename, a
+#   customer, a host, a secret. A likely leak goes back by kind and counts
+#   toward the same three drafts. run-issue uses this monitor's
+#   decision_model; empty turns the check off.
 #   The decision model in classify sees the same redacted bundle the
 #   analyst does, nothing more.
 #

@@ -1,6 +1,11 @@
+import contextlib
+import io
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -80,6 +85,75 @@ class LeakCheckDecisionTests(unittest.TestCase):
             self.assertEqual(handed_over_verdict(verdict, public=True), "engine")
         self.assertEqual(handed_over_verdict("workflow", public=True), "workflow")
         self.assertEqual(handed_over_verdict("workflow", public=False), "engine")
+
+
+class SemanticLeakCheckTests(unittest.TestCase):
+    CHECK = {"case_id": "c1", "attempt": 1, "max_attempts": 3, "auto_file": True, "auto_skip": False}
+
+    @staticmethod
+    def answer(probability, kind="none", ok=True):
+        return {"ok": ok, "private": {"kind": "boolean", "probability": probability},
+                "kind": {"kind": "choice", "value": kind, "probabilities": {kind: 0.9}}}
+
+    def test_a_likely_leak_goes_back_by_kind_and_a_clear_draft_keeps_its_route(self):
+        from leak_check import semantic_review
+
+        clear = semantic_review(self.answer(0.02, "person"), self.CHECK)
+        self.assertEqual((clear["flagged"], clear["auto_file"], clear["kind"], clear["label"]),
+                         (False, True, "", "clear (2%)"))
+        flagged = semantic_review(self.answer(0.5, "customer"), self.CHECK)
+        self.assertEqual((flagged["flagged"], flagged["retry"], flagged["auto_file"]), (True, True, False))
+        self.assertIn("customer", flagged["kind_text"])
+        self.assertIn("(50%)", flagged["label"])
+        self.assertEqual(semantic_review(self.answer(0.9, "bogus"), self.CHECK)["kind_text"],
+                         "something personal or private")
+
+    def test_an_unavailable_model_never_blocks_a_draft_the_scan_passed(self):
+        from leak_check import semantic_review
+
+        for decision in ({"ok": False, "error_kind": "timeout"}, {}, {"ok": True}):
+            result = semantic_review(decision, self.CHECK)
+            self.assertEqual((result["available"], result["retry"], result["blocked"], result["auto_file"]),
+                             (False, False, False, True))
+        self.assertEqual(semantic_review({"ok": False, "error_kind": "noModel"}, self.CHECK)["label"],
+                         "unavailable (noModel)")
+
+    def test_flagged_drafts_count_toward_the_same_three_drafts(self):
+        import leak_check
+        from common import case_dir, empty_state, load_state, save_state
+
+        def run(step, cfg):
+            out = io.StringIO()
+            with mock.patch.object(leak_check, "read_stdin_json", return_value=cfg), \
+                    contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                step()
+            return json.loads(out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state = empty_state()
+            state["signatures"]["fp"] = {"status": "analyzing"}
+            save_state(state_path, state)
+            folder = case_dir(state_path, "fp")
+            folder.mkdir(parents=True)
+            (folder / "case.json").write_text(json.dumps({"case_id": "c1", "public": True}))
+            draft = {"verdict": "engine", "confidence": "high", "title": "Engine drops events",
+                     "body": LeakCheckDecisionTests.BODY}
+            cfg = {"state_file": str(state_path), "fingerprint": "fp", "engine_repo": ALLOWED[0],
+                   "workflows_repo": ALLOWED[1], "decision_model": "dm", "draft": draft}
+            verdicts = []
+            for _ in range(3):
+                passed = run(leak_check.main, cfg)
+                self.assertTrue(passed["semantic"])
+                verdicts.append(run(leak_check.semantic_main, {**cfg, "check": passed,
+                                                               "decision": self.answer(0.9, "person")}))
+            saved = load_state(state_path)["signatures"]["fp"]
+            off = run(leak_check.main, {**cfg, "decision_model": ""})
+        self.assertEqual([(v["attempt"], v["retry"], v["blocked"]) for v in verdicts],
+                         [(1, True, False), (2, True, False), (3, False, True)])
+        self.assertEqual(saved["status"], "blocked")
+        self.assertIn("person", saved["reason"])
+        self.assertFalse(off["semantic"], "an empty decision_model skips the check")
 
 
 if __name__ == "__main__":

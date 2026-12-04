@@ -101,9 +101,16 @@ model or a gate, so it keeps watching while a draft waits for you.
   placeholders. Workflows outside this registry are anonymized, and their own
   bugs are never filed. A leak check then scans each draft for every removed
   value and the same patterns. It asks for a new draft (three at most) and runs
-  once more right before filing.
+  once more right before filing. A draft that passes goes to the same decision
+  model, which sees only its title and body and is asked whether it reveals a
+  person, an internal project or codename, a customer, a private repository or
+  host, or a secret. At 50% or more the draft goes back to the analyst by kind
+  only, within the same three drafts. If the model is unavailable the draft
+  carries on (noted in the state file), and `decision_model=""` turns the
+  check off.
 - **The gate** (one per `run-issue` run, open on its own dashboard): shows the
-  target repository, the draft and the evidence. File it, revise it with
+  target repository, the semantic leak check's result, the draft and the
+  evidence. File it, revise it with
   feedback, skip it (asked again if it recurs), or mute it for good. `autopilot=true` files clean medium- and high-confidence drafts
   without asking and skips the rest; leaving it off is strongly recommended.
 - **Supervisor hand-off**: while a supervisor that fixes workflows in place is

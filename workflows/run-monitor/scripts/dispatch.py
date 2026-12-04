@@ -87,6 +87,7 @@ def build_command(cfg: dict, fp: str) -> list[str]:
         "registry_root": cfg.get("registry_root") or "",
         "conductor_version": cfg.get("conductor_version") or "",
         "autopilot": "true" if cfg.get("autopilot") else "false",
+        "decision_model": str(cfg.get("decision_model") or "").strip(),
     }
     command = ["conductor", "run", str(cfg["issue_workflow"]), "--web-bg"]
     for key, value in inputs.items():
