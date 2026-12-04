@@ -138,20 +138,29 @@ class SupervisorHandOffTests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
-    def test_registry_cache_snapshot_without_index_lists_its_workflows_as_public(self):
+    def test_registry_cache_snapshot_reads_the_meta_index_and_fetches_unmaterialized_workflows(self):
         import bootstrap
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for rel, name in (("workflows/run-monitor/workflow.yaml", "run-monitor"),
-                              ("workflows/run-monitor/issue.yaml", "run-issue"),
-                              ("workflows/run-monitor/tests/fixture.yaml", "fixture")):
-                (root / rel).parent.mkdir(parents=True, exist_ok=True)
-                (root / rel).write_text(f"workflow:\n  name: {name}\n")
-            registry_root, public = bootstrap.public_workflows(str(root / "workflows" / "run-monitor"))
+            root, meta = Path(tmp) / "public" / "abc123", Path(tmp) / "public" / "_meta" / "abc123"
+            (root / "workflows" / "run-monitor").mkdir(parents=True)
+            (root / "workflows" / "run-monitor" / "workflow.yaml").write_text("workflow:\n  name: run-monitor\n")
+            meta.mkdir(parents=True)
+            (meta / "index.yaml").write_text("workflows:\n  run-monitor:\n    path: workflows/run-monitor/workflow.yaml\n"
+                                             "  sdd-plan:\n    path: workflows/sdd/plan.yaml\n")
+            source = {"registry_type": "github", "source": "o/r", "full_sha": "f" * 40}
+            (meta / "source.json").write_text(json.dumps(source))
+            fetched = []
+
+            def fetch(src, rel):
+                fetched.append((src, rel))
+                return "workflow:\n  name: plan\n"
+
+            registry_root, public = bootstrap.public_workflows(str(root / "workflows" / "run-monitor"), fetch=fetch)
             self.assertEqual(registry_root, str(root.resolve()))
             self.assertEqual(public, {"run-monitor": "workflows/run-monitor/workflow.yaml",
-                                      "run-issue": "workflows/run-monitor/issue.yaml"})
+                                      "plan": "workflows/sdd/plan.yaml"})
+            self.assertEqual(fetched, [(source, "workflows/sdd/plan.yaml")])
 
 
 class IssueRunTests(unittest.TestCase):

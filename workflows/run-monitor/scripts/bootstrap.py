@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -80,31 +81,44 @@ def engine_dir() -> str:
     return out if rc == 0 and os.path.isdir(out) else ""
 
 
-def public_workflows(workflow_dir: str) -> tuple[str, dict[str, str]]:
+INDEX_PATH_RE = re.compile(r"^\s+path:\s*['\"]?([^'\"\s]+)", re.MULTILINE)
+WORKFLOW_NAME_RE = re.compile(r"^workflow:\s*\n(?:[ \t]+.*\n)*?[ \t]+name:\s*['\"]?([\w.-]+)", re.MULTILINE)
+
+
+def fetch_from_github(source: dict, rel: str) -> str:
+    """A file of the registry at the snapshot's commit, or "" when gh cannot read it."""
+    if source.get("registry_type") != "github" or not source.get("source") or not source.get("full_sha"):
+        return ""
+    rc, out, _ = run_gh(["api", f"repos/{source['source']}/contents/{rel}?ref={source['full_sha']}",
+                         "-H", "Accept: application/vnd.github.raw"])
+    return out if rc == 0 else ""
+
+
+def public_workflows(workflow_dir: str, fetch=fetch_from_github) -> tuple[str, dict[str, str]]:
     """The registry root and its published workflows (name -> path), read from index.yaml.
 
-    A Conductor registry cache snapshot holds only `workflows/`, without index.yaml; there every
-    workflow file under `workflows/<dir>/` is one this registry publishes. Parsed with regular
-    expressions so the monitor needs no YAML library.
+    Run from the registry, the workflow sits in Conductor's cache snapshot
+    (<registry>/<sha>/), which holds only the workflows fetched so far; the
+    index and source are under <registry>/_meta/<sha>/, and the rest are
+    read from GitHub at that commit. Parsed with regular expressions so the
+    monitor needs no YAML library.
     """
     root = Path(workflow_dir).resolve().parents[1] if workflow_dir else None
     if not root:
         return "", {}
-    index = root / "index.yaml"
-    if index.is_file():
-        rels = [m.group(1) for m in re.finditer(r"^\s+path:\s*['\"]?([^'\"\s]+)",
-                                                index.read_text(encoding="utf-8"), re.MULTILINE)]
-    elif (root / "workflows").is_dir():
-        rels = sorted(p.relative_to(root).as_posix() for p in (root / "workflows").glob("*/*.yaml"))
-    else:
+    meta = root.parent / "_meta" / root.name
+    index = next((p for p in (root / "index.yaml", meta / "index.yaml") if p.is_file()), None)
+    if not index:
         return "", {}
+    try:
+        source = json.loads((meta / "source.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        source = {}
     found: dict[str, str] = {}
-    for rel in rels:
+    for rel in INDEX_PATH_RE.findall(index.read_text(encoding="utf-8")):
         target = root / rel
-        if not target.is_file():
-            continue
-        name = re.search(r"^workflow:\s*\n(?:[ \t]+.*\n)*?[ \t]+name:\s*['\"]?([\w.-]+)",
-                         target.read_text(encoding="utf-8"), re.MULTILINE)
+        text = target.read_text(encoding="utf-8") if target.is_file() else fetch(source, rel) if source else ""
+        name = WORKFLOW_NAME_RE.search(text)
         if name:
             found[name.group(1)] = rel
     return str(root), found
