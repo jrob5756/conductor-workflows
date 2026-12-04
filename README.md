@@ -52,6 +52,21 @@ done plan continues where it stopped. A plan file the worktree lacks
 first epic. The workflow never pushes, opens a pull request, or removes the
 worktree. The run's output reports its `worktree_path` and `branch`.
 
+### Implementation coder model
+
+`sdd-implement` runs each epic's coder and epic fixer on `coder_model`
+(default `claude-sonnet-5.5`). Before the coder starts an epic, a Conductor
+`type: decision` step asks a Copilot decision model (`decision_model`, default
+`microsoft-decision-1-1`, experimental) how complex and risky the epic is: Low,
+Medium, or High. Only when it rates the epic High with probability of at least
+0.85 does that epic use `coder_model_heavy` (default `claude-opus-5.5`). The
+choice holds for every coder and epic fixer round of that epic and is made
+again for the next one. Any decision failure keeps `coder_model`. The run's
+`coder_model_choices` output lists each epic's model and the reason. Set
+`coder_model_heavy=""` or `decision_model=""` to always use `coder_model`. The
+decision model needs `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API` in
+Conductor's environment; without it every epic uses `coder_model`.
+
 ### Run monitor behavior
 
 `run-monitor` watches the Conductor runs on your machine (typically with
