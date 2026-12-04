@@ -20,6 +20,11 @@
 #     ↓
 #   plan_approval             approve / revise / stop (human gate)
 #     ↓
+#   coder_route (set)         is the coder model picker on?
+#     ↓  ↘ coder_complexity   [decision] how complex is the approved plan?
+#     ↓      ↓
+#   coder_pick (set)          the light coder model for a plan it is sure is
+#     ↓                       Low, coder_model otherwise — fixed for the run
 #   coder                     implement on autopilot, run the repo's own
 #     ↓                       build, lint and tests
 #   ship_draft                [git-workflow skill] stage, commit, push, draft PR
@@ -38,9 +43,11 @@
 #   conflict_check (script)   again: the base may have moved during the review
 #     ↓
 #   ci_wait (script) ←─────┐  pr-review's CI logic: reuse, approve or re-run
-#     ↓  ↘ ci_fixer ───────┤  once, then wait on the pinned head; failed →
-#     ↓  ↘ ci_failed_gate ─┘  fixed automatically (≤ max_ci_fix_rounds), then
-#     ↓                       fix / re-run / merge anyway / stop (human gate);
+#     ↓  ↘ ci_failure_logs ┤  once, then wait on the pinned head; failed →
+#     ↓      ↓ ci_triage   │  [decision] flaky or infrastructure? a sure
+#     ↓      ↓ ci_rerun ───┤  verdict re-runs CI once per head, else →
+#     ↓  ↘ ci_fixer ───────┤  fixed automatically (≤ max_ci_fix_rounds), then
+#     ↓  ↘ ci_failed_gate ─┘  fix / re-run / merge anyway / stop (human gate);
 #     ↓                       a pushed fix goes back through conflict_check
 #   merge_gate                merge / don't merge (human gate)
 #     ↓
@@ -57,7 +64,14 @@
 #   `ci_fixer` reads the failed jobs' logs and pushes a fix, which goes back
 #   through `conflict_check` to a fresh CI wait on the new head. A failure it
 #   judges flaky or infrastructure goes straight back to `ci_wait`, which
-#   re-runs the failed runs. After `max_ci_fix_rounds` rounds, or when the
+#   re-runs the failed runs. Before the fixer starts, `ci_triage` shows a
+#   decision model the failed jobs' names, annotations and log tails; when it
+#   is at least 85% sure the failure is flaky or infrastructure, `ci_rerun`
+#   sends the run straight back to `ci_wait` without the fixer. That happens
+#   at most once per head commit, only on the head's first failure, and each
+#   re-run spends one of the same `max_ci_fix_rounds`. An unsure, failed or
+#   disabled decision changes nothing: the fixer runs as before, with the
+#   model's guess as a hint. After `max_ci_fix_rounds` rounds, or when the
 #   fixer finds nothing a fix or re-run could change, or CI could not be
 #   verified at all, `ci_failed_gate` shows the diagnosis and asks whether to
 #   fix again, re-run, merge anyway or stop. The
@@ -159,9 +173,27 @@
 #
 # Requires:
 #   - git and gh (GitHub CLI) on PATH, with `gh auth status` passing
-#   - python3 on PATH (used by the bootstrap, worktree_verify, ci_wait and
-#     merge steps)
+#   - python3 on PATH (used by the bootstrap, worktree_verify, ci_wait,
+#     ci_failure_logs, ci_rerun and merge steps)
 #   - The plugins listed above installed from the `jason-tools` marketplace
+#   - For the decision steps (`coder_complexity`, `ci_triage`):
+#     COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in Conductor's
+#     environment. Without it they return ok:false and the run behaves as if
+#     `decision_model` were empty: coder_model for every plan, and the CI
+#     fixer for every failure.
+#
+# Decision steps
+#   Two cheap Copilot decision-model calls (no session, no tools, a second or
+#   two each) sit in front of expensive defaults. Both act only when the model
+#   is at least 85% sure, and fall back to the default on any ok:false.
+#     coder_complexity  scores the approved plan Low / Medium / High. Only a
+#                       sure Low runs the coder on `coder_model_light`; the
+#                       pick is made once, before the first coder round, and
+#                       kept for every later round.
+#     ci_triage         classifies a CI failure as caused by the change, a
+#                       flaky test, infrastructure or unclear, to skip the CI
+#                       fixer for a sure flaky or infrastructure failure.
+#   `decision_model=""` turns both off.
 
 workflow:
   name: ship
@@ -211,13 +243,31 @@ workflow:
       type: number
       required: false
       default: 2
-      description: "How many times, in total, failed CI is diagnosed and fixed automatically before the run asks you (or, under autopilot, fails). Each round reads the failed jobs' logs and either pushes a fix or, for a flaky or infrastructure failure, re-runs CI. Set 0 to always ask."
+      description: "How many times, in total, failed CI is diagnosed and fixed automatically before the run asks you (or, under autopilot, fails). Each round reads the failed jobs' logs and either pushes a fix or, for a flaky or infrastructure failure, re-runs CI. A re-run the decision model orders without the fixer (see `decision_model`) spends a round too. Set 0 to always ask."
 
     ignored_checks:
       type: array
       required: false
       default: ["license/cla"]
       description: "Exact, case-sensitive PR check names that the CI wait does not wait for or treat as failures, as in pr-review. Pass `[]` to wait on every check. Exclusions are disclosed in the CI summary."
+
+    coder_model:
+      type: string
+      required: false
+      default: claude-opus-5.5
+      description: "Model the coder implements the plan with, unless the decision model is sure the plan is simple (see `coder_model_light`)."
+
+    coder_model_light:
+      type: string
+      required: false
+      default: claude-sonnet-5.5
+      description: "Cheaper coder model used instead of `coder_model` when the decision model is at least 85% sure the approved plan is a small, local, mechanical change. Picked once before the first coder round and kept for the whole run. Empty disables the picker."
+
+    decision_model:
+      type: string
+      required: false
+      default: microsoft-decision-1-1
+      description: "Copilot decision model (experimental) that scores the plan's complexity to pick the coder model, and triages failed CI so a sure flaky or infrastructure failure is re-run without the CI fixer. Empty disables both. Needs COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in Conductor's environment; without it both fall back to today's behaviour."
 
   context:
     mode: explicit
@@ -683,7 +733,7 @@ agents:
     routes:
       - to: ask_questions
         when: "{{ workflow.input.ask_questions and not workflow.input.autopilot and (output.open_questions | length) > 0 and ask_questions is not defined }}"
-      - to: coder
+      - to: coder_route
         when: "{{ workflow.input.autopilot }}"
       - to: plan_approval
 
@@ -747,7 +797,7 @@ agents:
     options:
       - label: Approve & implement
         value: approve
-        route: coder
+        route: coder_route
       - label: Revise the plan
         value: revise
         route: planner
@@ -760,10 +810,102 @@ agents:
   # Implementation
   # ---------------------------------------------------------------------------
 
+  - name: coder_route
+    description: Decides whether the coder model picker runs — it needs a decision model and a light model that differs from coder_model
+    # Reached only from planner (autopilot) and plan_approval, both before the
+    # first coder round; later coder rounds route to coder directly, so the
+    # model picked below is never re-picked mid-run.
+    type: set
+    input:
+      - workflow.input.decision_model
+      - workflow.input.coder_model
+      - workflow.input.coder_model_light
+    output_type: boolean
+    value: "{{ (workflow.input.decision_model | length) > 0 and (workflow.input.coder_model_light | length) > 0 and workflow.input.coder_model_light != workflow.input.coder_model }}"
+    routes:
+      - to: coder_complexity
+        when: "{{ output }}"
+      - to: coder_pick
+
+  - name: coder_complexity
+    type: decision
+    description: Asks a Copilot decision model how complex the approved plan is, so a simple one can run on the lighter coder model
+    model: "{{ workflow.input.decision_model }}"
+    timeout_ms: 10000
+    input:
+      - issue_resolver.output.issue_title
+      - planner.output.summary
+      - planner.output.plan
+    context: "{{ {'issue_title': issue_resolver.output.issue_title, 'summary': planner.output.summary, 'plan': planner.output.plan[:100000]} | tojson }}"
+    questions:
+      complexity:
+        kind: score
+        instructions: >-
+          How hard is it to implement this approved plan correctly? Judge the
+          work the plan describes — how many files and modules it touches, how
+          subtle the logic is, and how much could break — not how long or
+          detailed the plan is.
+        levels:
+          - label: Low
+            description: A small, local, mechanical change — one or a few files in one area, following an existing pattern (a rename, a config, text or docs change, a straightforward bug fix, a simple added option or test), with little room to get it subtly wrong.
+          - label: Medium
+            description: A moderate multi-file change — new logic or a feature with tests inside one module or a few, following the codebase's conventions, where care is needed but the design is clear.
+          - label: High
+            description: A cross-cutting, subtle or risky change — many modules or public interfaces, concurrency, security, persistence or data migrations, performance-sensitive or tricky algorithmic logic, or a design that is still uncertain.
+    routes:
+      - to: coder_pick
+
+  - name: coder_pick
+    description: Picks the coder model once for the whole run — the light model only for a plan the decision model is sure is Low complexity, coder_model otherwise
+    # coder_complexity runs only on the coder_route path, which happens once,
+    # before the first coder round, so its output is never stale here; the
+    # coder_route guard keeps a disabled picker from reading it at all.
+    type: set
+    input:
+      - workflow.input.decision_model
+      - workflow.input.coder_model
+      - workflow.input.coder_model_light
+      - coder_route.output
+      - coder_complexity.output?
+    value: |
+      {%- set d = coder_complexity.output if (coder_route.output and coder_complexity is defined and coder_complexity.output) else {} -%}
+      {%- set ok = d.ok is defined and d.ok -%}
+      {%- set answer = d.complexity if (ok and d.complexity is defined) else {} -%}
+      {%- set p_low = (answer.probabilities.Low if (answer.probabilities is defined and answer.probabilities.Low is defined) else 0) | float -%}
+      {%- set level = answer.level if answer.level is defined else '' -%}
+      {%- set light = ok and p_low >= 0.85 -%}
+      {%- set model = workflow.input.coder_model_light if light else workflow.input.coder_model -%}
+      {%- if not coder_route.output -%}
+      {%- set why = 'model picker off (decision_model or coder_model_light is empty, or the same as coder_model)' -%}
+      {%- elif not ok -%}
+      {%- set why = 'decision model gave no answer (' ~ (d.error_kind if (d.error_kind is defined and d.error_kind) else 'no output') ~ ')' -%}
+      {%- else -%}
+      {%- set why = (d.model if (d.model is defined and d.model) else workflow.input.decision_model) ~ ' scored the plan ' ~ level ~ ' (P(Low) ' ~ ((p_low * 100) | round | int) ~ '%' ~ (', at least 85% needed for the light model' if not light else '') ~ ')' -%}
+      {%- endif -%}
+      {{ {'model': model, 'light': light, 'level': level, 'p_low': p_low, 'reason': model ~ ' — ' ~ why} | tojson }}
+    output:
+      model:
+        type: string
+        description: The model every coder round of this run uses
+      light:
+        type: boolean
+        description: True when the light model was picked
+      level:
+        type: string
+        description: The complexity level the decision model gave, or empty when it gave none
+      p_low:
+        type: number
+        description: The decision model's probability that the plan is Low complexity, or 0
+      reason:
+        type: string
+        description: Which model was picked and why
+    routes:
+      - to: coder
+
   - name: coder
     description: Implements the approved plan on autopilot and verifies it with the repository's own build, lint and test commands
     max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
-    model: claude-opus-5.5
+    model: "{{ coder_pick.output.model }}"
     context_tier: long_context
     reasoning:
       effort: high
@@ -780,6 +922,7 @@ agents:
       - worktree_verify.output.branch
       - workflow.input.autopilot
       - workflow.input.max_autopilot_rounds
+      - coder_pick.output
       - coder.output?
       - implementation_stalled.output?
     system_prompt: |
@@ -920,6 +1063,8 @@ agents:
       {% endfor %}
 
       **Verification:** {{ coder.output.verification }}
+
+      **Coder model:** {{ coder_pick.output.reason }}
 
       **Worktree:** `{{ worktree_verify.output.worktree_path }}`
 
@@ -1313,12 +1458,106 @@ agents:
         when: "{{ output.passed }}"
       # CI finished and failed: fix it automatically in every mode, bounded by
       # max_ci_fix_rounds. CI that could not be verified at all (ok false: auth,
-      # API or startup errors) is not something a code change fixes.
+      # API or startup errors) is not something a code change fixes. A re-run
+      # that ci_triage ordered spends a round just like a fixer attempt, so
+      # the two together can never exceed the budget. With a decision model,
+      # the failure is triaged first; ci_failure_logs and ci_rerun send
+      # anything it does not settle on to ci_fixer.
+      - to: ci_failure_logs
+        when: "{{ output.ok and workflow.input.decision_model and ((ci_fixer.output.round if ci_fixer is defined else 0) + (ci_rerun.output.reruns if ci_rerun is defined else 0)) < workflow.input.max_ci_fix_rounds }}"
       - to: ci_fixer
-        when: "{{ output.ok and (ci_fixer.output.round if ci_fixer is defined else 0) < workflow.input.max_ci_fix_rounds }}"
+        when: "{{ output.ok and ((ci_fixer.output.round if ci_fixer is defined else 0) + (ci_rerun.output.reruns if ci_rerun is defined else 0)) < workflow.input.max_ci_fix_rounds }}"
       - to: ci_failed
         when: "{{ workflow.input.autopilot }}"
       - to: ci_failed_gate
+
+  - name: ci_failure_logs
+    description: Collects the failed jobs' names, annotations and log tails for the CI triage, on a head's first failure only
+    # Reached only from ci_wait, so ci_wait.output is the failure being
+    # triaged. It reads its own previous output to remember which heads have
+    # already failed: a head is triaged once, and its second failure goes to
+    # the CI fixer however the first was handled.
+    type: script
+    command: python3
+    timeout: 300
+    input:
+      - bootstrap.output.name_with_owner
+      - ci_wait.output
+      - planner.output.summary
+      - coder.output?
+      - ci_failure_logs.output?
+    args:
+      - "{{ workflow.dir }}/scripts/ci_triage.py"
+      - gather
+    stdin: |
+      {{ {
+        "nwo": bootstrap.output.name_with_owner,
+        "ci": ci_wait.output,
+        "change_summary": planner.output.summary,
+        "files_changed": (coder.output.files_changed if (coder is defined and coder.output) else []),
+        "previous": (ci_failure_logs.output if (ci_failure_logs is defined and ci_failure_logs.output) else {})
+      } | tojson }}
+    routes:
+      - to: ci_triage
+        when: "{{ output.triage }}"
+      - to: ci_fixer
+
+  - name: ci_triage
+    type: decision
+    description: Asks a Copilot decision model whether the failed CI jobs failed because of the change, a flaky test or the CI infrastructure
+    model: "{{ workflow.input.decision_model }}"
+    timeout_ms: 10000
+    input:
+      - ci_failure_logs.output.context
+    context: "{{ ci_failure_logs.output.context | tojson }}"
+    questions:
+      cause:
+        kind: choice
+        instructions: >-
+          These CI jobs failed on a pull request. `change_summary` and
+          `files_changed` describe the pull request; each failed job has its
+          failed steps, annotations and the tail of its log. Why did they fail?
+          Judge from the actual error lines, not from the job names.
+        options:
+          change: Caused by the pull request's change — a failing assertion or test, or a compile, type-check, lint or formatting error, in or near the changed code or in behaviour the change could affect. A deterministic error that names the changed code belongs here.
+          flaky: A flaky test unrelated to the change — an intermittent timing, race, ordering or random-seed failure, or a test timeout in code the change does not touch, that a re-run would most likely pass.
+          infrastructure: The CI runner or infrastructure failed, not the code — the runner lost communication, was shut down or ran out of disk or memory; network, DNS or TLS errors; a package registry, container registry or GitHub outage; rate limiting; or a job cancelled or timed out before its tests ran.
+          unclear: The logs do not show enough to tell, or the failed jobs point to different causes.
+    routes:
+      - to: ci_rerun
+
+  - name: ci_rerun
+    description: Re-runs CI without the CI fixer when the triage is sure the failure is flaky or infrastructure and this head has not been re-run on such a verdict, else hands the failure to the CI fixer
+    # Reached only through ci_failure_logs → ci_triage, so ci_triage.output is
+    # this failure's; the script still refuses to act unless the triaged head
+    # is ci_wait's current head. The re-run itself is ci_wait's: it re-runs
+    # failed runs on entry, the same path ci_fixer's retry_ci takes. It reads
+    # its own previous output to keep the re-run count (which ci_wait charges
+    # against max_ci_fix_rounds) and the history shown at the gates.
+    type: script
+    command: python3
+    timeout: 60
+    input:
+      - ci_wait.output
+      - ci_failure_logs.output
+      - ci_triage.output
+      - workflow.input.decision_model
+      - ci_rerun.output?
+    args:
+      - "{{ workflow.dir }}/scripts/ci_triage.py"
+      - apply
+    stdin: |
+      {{ {
+        "ci": ci_wait.output,
+        "gathered": ci_failure_logs.output,
+        "decision": ci_triage.output,
+        "decision_model": workflow.input.decision_model,
+        "previous": (ci_rerun.output if (ci_rerun is defined and ci_rerun.output) else {})
+      } | tojson }}
+    routes:
+      - to: ci_wait
+        when: "{{ output.rerun }}"
+      - to: ci_fixer
 
   - name: ci_failed
     type: terminate
@@ -1326,10 +1565,14 @@ agents:
     input:
       - ci_wait.output
       - ci_fixer.output?
+      - ci_rerun.output?
       - ship_draft.output.pr_url
     reason: >-
       Autopilot stopped before merging: CI did not pass on
       {{ ci_wait.output.head_sha or 'the pull request head' }}. {{ ci_wait.output.summary }}
+      {% if ci_rerun is defined and ci_rerun.output and ci_rerun.output.reruns %}CI was re-run
+      {{ ci_rerun.output.reruns }} time(s) on a flaky or infrastructure verdict
+      ({{ ci_rerun.output.history | map(attribute='reason') | join('; ') }}).{% endif %}
       {% if ci_fixer is defined and ci_fixer.output %}After {{ ci_fixer.output.round }}
       automatic fix round(s), the last diagnosis was: {{ ci_fixer.output.diagnosis }}{% endif %}
       The pull request is left open with its worktree and branch intact —
@@ -1359,11 +1602,21 @@ agents:
       **CI start:** {{ ci_wait.output.start_summary }}
       {% endif %}
 
+      {% if ci_rerun is defined and ci_rerun.output and ci_rerun.output.history %}
+      ---
+
+      **CI triage** ({{ ci_rerun.output.reruns }} automatic re-run(s), each
+      spending one of the {{ workflow.input.max_ci_fix_rounds }} automatic rounds):
+      {% for item in ci_rerun.output.history %}
+      - `{{ item.head_sha[:12] }}` → {{ 're-run' if item.action == 'rerun' else 'CI fixer' }}: {{ item.reason }}
+      {% endfor %}
+      {% endif %}
+
       {% if ci_fixer is defined %}
       ---
 
       The CI fixer has run {{ ci_fixer.output.round }} time(s) (automatic
-      budget: {{ workflow.input.max_ci_fix_rounds }}). The last attempt {% if ci_fixer.output.pushed %}pushed a change{% else %}**pushed nothing**{% endif %}.
+      budget: {{ workflow.input.max_ci_fix_rounds }}, shared with the re-runs above). The last attempt {% if ci_fixer.output.pushed %}pushed a change{% else %}**pushed nothing**{% endif %}.
 
       **Diagnosis:** {{ ci_fixer.output.diagnosis }}
 
@@ -1426,6 +1679,7 @@ agents:
       - worktree_verify.output.worktree_path
       - worktree_verify.output.branch
       - ci_fixer.output?
+      - ci_rerun.output?
     system_prompt: |
       You fix CI failures on a pull request that is otherwise ready to merge.
       You work only inside the worktree you are given.
@@ -1461,6 +1715,15 @@ agents:
       {% for item in ci_wait.output.findings %}
       - **{{ item.title }}:** {{ item.body }}
       {% endfor %}
+      {#- Only this failure's triage: same head and same CI result, which a
+          re-run (new attempt numbers) or a push (new head) always changes. #}
+      {% if ci_rerun is defined and ci_rerun.output and ci_rerun.output.hint
+            and not ci_rerun.output.rerun
+            and ci_rerun.output.head_sha == ci_wait.output.head_sha
+            and ci_rerun.output.ci_summary == ci_wait.output.summary %}
+
+      **Triage hint:** {{ ci_rerun.output.hint }}
+      {% endif %}
 
       {% if ci_fixer is defined and ci_fixer.output %}
       ## This is attempt {{ ci_fixer.output.round + 1 }}
@@ -1572,7 +1835,8 @@ agents:
       # A pushed fix moves the head, so conflicts are checked again (the base
       # may have moved too) and CI is waited on for the new commit before any
       # merge. A flaky or infrastructure failure goes back to ci_wait, which
-      # re-runs failed runs on entry. Either way ci_wait sends a further failure
+      # re-runs failed runs on entry (ci_rerun takes the same path without the
+      # fixer when ci_triage is sure). Either way ci_wait sends a further failure
       # back here only while max_ci_fix_rounds lasts, so the loop is bounded.
       # Anything else would fail the same way again: a human decides, or
       # autopilot stops.
@@ -1603,6 +1867,10 @@ agents:
 
       **Mergeable:** {{ conflict_check.output.mergeable }} (checked before CI)
       **CI:** passed on `{{ ci_wait.output.head_sha }}`. {{ ci_wait.output.summary }}
+      {% if ci_rerun is defined and ci_rerun.output and ci_rerun.output.reruns %}
+      **CI re-runs without the fixer:** {{ ci_rerun.output.reruns }} — {{ ci_rerun.output.history | selectattr('action', 'equalto', 'rerun') | map(attribute='reason') | join('; ') }}
+      {% endif %}
+      **Coder model:** {{ coder_pick.output.reason }}
 
       ---
 
@@ -1979,6 +2247,10 @@ output:
   ci_summary: "{{ ci_wait.output.summary if ci_wait is defined else '' }}"
   ci_fix_rounds: "{{ ci_fixer.output.round if ci_fixer is defined else 0 }}"
   ci_fix_summary: "{{ ci_fixer.output.summary if ci_fixer is defined else '' }}"
+  ci_auto_reruns: "{{ ci_rerun.output.reruns if ci_rerun is defined else 0 }}"
+  ci_triage_history: "{{ ci_rerun.output.history | tojson if ci_rerun is defined else '[]' }}"
+  coder_model: "{{ coder_pick.output.model if coder_pick is defined else '' }}"
+  coder_model_reason: "{{ coder_pick.output.reason if coder_pick is defined else '' }}"
   merged: "{{ merge.output.merged if merge is defined else false }}"
   merge_commit: "{{ merge.output.merge_commit if merge is defined else '' }}"
   merge_blocked_by_conflicts: "{{ merge.output.blocked_by_conflicts if merge is defined else false }}"
