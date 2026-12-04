@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Hand queued problems to detached run-issue runs, so the monitor keeps polling.
 
-For each queued problem, while fewer than `max_open_issues` run-issue runs
-are open:
+Two steps around the workflow's `classify` decision step:
 
+`dispatch.py pick` (the `pick` step), when fewer than `max_open_issues`
+run-issue runs are open, takes up to PICK_MAX queued problems:
 1. already filed on GitHub (found by fingerprint)? close it, no tokens;
 2. build the redacted evidence bundle and the case files;
-3. ask a decision model (experimental, under a second, no chat session)
-   what the redacted evidence shows; a confident environment problem or
-   noise, or a bug in a private workflow (never filed), is closed here.
-   Skipped for engine bugs the supervisor handed over;
-4. otherwise launch `run-issue` in the background (`conductor run --web-bg`).
-   It analyzes the case, drafts the issue and waits at its own gate for as
-   long as you take; poll notices when it ends without a decision.
+3. hand the bundle to `classify`, which asks a Copilot decision model
+   (experimental, under a second, no chat session) what the redacted
+   evidence shows. Engine bugs the supervisor handed over skip it.
+
+`dispatch.py launch` (the `dispatch` step) then closes the cases the
+decision model is sure about (an environment problem or noise, or a bug in a
+private workflow, which is never filed) and launches `run-issue` in the
+background (`conductor run --web-bg`) for the rest, up to `max_open_issues`;
+any beyond that go back to the front of the queue. Each run-issue run
+analyzes its case, drafts the issue and waits at its own gate for as long as
+you take; poll notices when it ends without a decision.
 """
 
 from __future__ import annotations
@@ -22,21 +27,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 from common import case_dir, emit, load_state, read_stdin_json, save_state, state_lock, to_iso, utc_now
-import decide
 from prepare import build_case, existing_issue, next_case
 
 LAUNCH_TIMEOUT = 120
 TRIAGE_CONFIDENT = 0.85
-VERDICTS = {
-    "engine": "A defect in the workflow engine itself (engine, providers, CLI, schema validation, routing, events) "
-              "that other workflows could hit",
-    "workflow": "A defect in the workflow's own YAML, prompts or scripts",
-    "environment": "Local setup, credentials, network, rate limits, a provider outage, a missing tool, or anything "
-                   "specific to this machine",
-    "noise": "Expected behavior, a one-off model quirk with nothing to fix, or too little evidence to act on",
-}
+# Bundles longer than this are cut before the decision model sees them.
+CONTEXT_CHARS = 20000
+# The classify step counts one workflow iteration per case, so one round takes
+# at most this many; the rest wait for the next poll.
+PICK_MAX = 10
 
 _DASHBOARD_RE = re.compile(r"Dashboard:\s*(https?://\S+)")
 _RUN_ID_LOG_RE = re.compile(r"-([0-9a-fA-F]{6,16})\.bg\.(?:stderr|stdout)\.log\b")
@@ -53,18 +55,14 @@ def open_issue_runs(state: dict) -> int:
     return sum(1 for sig in state["signatures"].values() if sig.get("status") == "analyzing")
 
 
-def triage(case: dict, model: str) -> dict:
-    """{verdict, probability, model} from the decision model, or {} when it is off, unavailable or unsure."""
-    if not model:
+def verdict_from(decision: dict, model: str) -> dict:
+    """{verdict, probability, model} from one classify answer, or {} when it failed or is missing."""
+    answer = (decision or {}).get("verdict") or {}
+    value = answer.get("value")
+    if not (decision or {}).get("ok") or not value:
         return {}
-    result = decide.ask([{"id": "case", "context": decide.context(case["bundle"][:20000]),
-                          "questions": [decide.choice("verdict", "What does this redacted evidence from a failed or "
-                                                                 "misbehaving workflow run show?", VERDICTS)]}], model)
-    answer = ((result.get("answers") or {}).get("case") or {}).get("verdict") or {}
-    if not result["ok"] or not answer.get("value"):
-        return {}
-    probability = next((p["probability"] for p in answer.get("probabilities") or [] if p.get("value") == answer["value"]), 0.0)
-    return {"verdict": answer["value"], "probability": probability, "model": result.get("model") or model}
+    probability = float((answer.get("probabilities") or {}).get(value) or 0.0)
+    return {"verdict": value, "probability": probability, "model": decision.get("model") or model}
 
 
 def closes(case: dict, verdict: dict) -> str:
@@ -127,17 +125,20 @@ def requeue(state_path: Path, fp: str) -> None:
         save_state(state_path, state)
 
 
-def main(runner=subprocess.run) -> None:
+def pick() -> None:
     cfg = read_stdin_json()
     state_path = Path(str(cfg["state_file"]))
     repos = [cfg["engine_repo"], cfg["workflows_repo"]]
     cap = int(cfg.get("max_open_issues") or 0)
-    launched, closed, dismissed, errors = [], [], [], []
-    while True:
+    ask = bool(str(cfg.get("decision_model") or "").strip())
+    picked, triage, closed, errors = [], [], [], []
+    with state_lock(state_path):
+        if cap and open_issue_runs(load_state(state_path)) >= cap:
+            emit({"ok": True, "cases": [], "triage": [], "already_filed": [], "error": "",
+                  "summary": "Dispatch: every run-issue slot is taken."})
+    while len(picked) < PICK_MAX:
         with state_lock(state_path):
             state = load_state(state_path)
-            if cap and open_issue_runs(state) >= cap:
-                break
             fp, sig = next_case(state)
             if fp:
                 sig["status"] = "analyzing"
@@ -146,7 +147,6 @@ def main(runner=subprocess.run) -> None:
             save_state(state_path, state)
         if not fp:
             break
-
         url = existing_issue(fp, repos)
         if url:
             update(state_path, fp, "already_filed", status="filed", issue_url=url)
@@ -158,29 +158,68 @@ def main(runner=subprocess.run) -> None:
             update(state_path, fp, "error", status="error", error=f"{type(exc).__name__}: {exc}")
             errors.append(f"could not prepare {fp}: {type(exc).__name__}: {exc}")
             continue
+        picked.append({"fp": fp, "kind": case["kind"], "workflow_label": case["workflow_label"],
+                       "public": bool(case.get("public")), "handoff": bool(sig.get("handoff"))})
+        if ask and not sig.get("handoff"):
+            triage.append({"fp": fp, "context": case["bundle"][:CONTEXT_CHARS]})
+    emit({"ok": not errors, "cases": picked, "triage": triage, "already_filed": closed, "error": "; ".join(errors),
+          "summary": f"Dispatch: picked {len(picked)} case(s), {len(triage)} for the decision model."})
 
-        reason = "" if sig.get("handoff") else closes(case, triage(case, str(cfg.get("decision_model") or "")))
+
+def launch_all(cfg: dict, picked: list[dict], answers: dict, runner=subprocess.run) -> dict:
+    state_path = Path(str(cfg["state_file"]))
+    cap = int(cfg.get("max_open_issues") or 0)
+    model = str(cfg.get("decision_model") or "")
+    launched, dismissed, errors = [], [], []
+    waiting = []
+    for case in picked:
+        reason = "" if case.get("handoff") else closes(case, verdict_from(answers.get(case["fp"]) or {}, model))
         if reason:
-            update(state_path, fp, "dismissed", status="dismissed", reason=reason, verdict="triage")
-            shutil.rmtree(case_dir(state_path, fp), ignore_errors=True)
+            update(state_path, case["fp"], "dismissed", status="dismissed", reason=reason, verdict="triage")
+            shutil.rmtree(case_dir(state_path, case["fp"]), ignore_errors=True)
             dismissed.append(f"{case['kind']} in {case['workflow_label']} ({reason})")
-            continue
+        else:
+            waiting.append(case)
+    if answers and not any(a.get("ok") for a in answers.values()):
+        unavailable = sorted({str(a.get("error_kind") or "failed") for a in answers.values()})
+        errors.append(f"decision model unavailable ({', '.join(unavailable)}); run-issue analyzes every case")
 
-        started = launch(cfg, fp, runner=runner)
+    with state_lock(state_path):
+        state = load_state(state_path)
+    mine = {case["fp"] for case in waiting}
+    running = sum(1 for fp, sig in state["signatures"].items() if sig.get("status") == "analyzing" and fp not in mine)
+    while waiting and not (cap and running >= cap):
+        case = waiting[0]
+        started = launch(cfg, case["fp"], runner=runner)
         if started.get("error"):
-            requeue(state_path, fp)
             errors.append(started["error"])
             break  # the next poll tries again
+        waiting.pop(0)
+        running += 1
         with state_lock(state_path):
             state = load_state(state_path)
-            record = state["signatures"][fp]
+            record = state["signatures"][case["fp"]]
             if record.get("status") == "analyzing":  # a fast run may have closed it already
                 record.update(run_id=started["run_id"], dashboard_url=started["dashboard_url"],
                               spawns=int(record.get("spawns") or 0) + 1)
-            state["history"].append({"at": to_iso(utc_now()), "fingerprint": fp, "outcome": "issue_run_started",
+            state["history"].append({"at": to_iso(utc_now()), "fingerprint": case["fp"], "outcome": "issue_run_started",
                                      "run_id": started["run_id"]})
             save_state(state_path, state)
         launched.append(f"{case['kind']} in {case['workflow_label']} → {started['dashboard_url'] or started['run_id']}")
+    for case in reversed(waiting):
+        requeue(state_path, case["fp"])
+    return {"launched": launched, "dismissed": dismissed, "errors": errors}
+
+
+def main(runner=subprocess.run) -> None:
+    cfg = read_stdin_json()
+    state_path = Path(str(cfg["state_file"]))
+    chosen = cfg.get("pick") or {}
+    answers = {str(k): v for k, v in (cfg.get("answers") or {}).items() if isinstance(v, dict)}
+    result = launch_all(cfg, list(chosen.get("cases") or []), answers, runner=runner)
+    launched, dismissed = result["launched"], result["dismissed"]
+    closed = list(chosen.get("already_filed") or [])
+    errors = [e for e in [chosen.get("error") or "", *result["errors"]] if e]
 
     with state_lock(state_path):
         state = load_state(state_path)
@@ -203,4 +242,4 @@ def main(runner=subprocess.run) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    pick() if sys.argv[1:2] == ["pick"] else main()

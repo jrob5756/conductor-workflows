@@ -23,16 +23,20 @@
 #     ├── nothing to hand off ┘
 #     ├── 5 consecutive errors ──→ poll_failed
 #     ↓ queued, below max_open_issues
-#   dispatch (script) ──────┘ for each queued problem:
-#                               already filed on GitHub (by fingerprint)?
-#                                 close it without a token;
-#                               build the redacted evidence bundle;
-#                               a decision model is sure it is environment
-#                                 or noise? close it without a token;
-#                               else launch a detached run-issue run
-#                                 (issue.yaml: analyst → leak check →
-#                                 human gate → file), which waits at its
-#                                 own gate while this monitor keeps polling
+#   pick (script)             for each queued problem:
+#     │                         already filed on GitHub (by fingerprint)?
+#     │                           close it without a token;
+#     │                         build the redacted evidence bundle
+#     ↓
+#   classify (decision step)  a Copilot decision model reads each bundle,
+#     ↓                       in parallel, with no chat session
+#   dispatch (script) ──────┘ sure it is environment or noise? close it
+#                               without a token; else launch a detached
+#                               run-issue run (issue.yaml: analyst → leak
+#                               check → human gate → file), which waits at
+#                               its own gate while this monitor keeps
+#                               polling; past max_open_issues, back to the
+#                               queue
 #
 # Privacy
 #   This repository and both issue targets are public, so two script layers
@@ -53,7 +57,7 @@
 #      generic patterns, reports leaks by kind only, and asks for a new draft.
 #      Three leaky drafts block the case. `file_issue` runs the scan once more
 #      right before `gh issue create`.
-#   The decision model in dispatch sees the same redacted bundle the
+#   The decision model in classify sees the same redacted bundle the
 #   analyst does, nothing more.
 #
 # Routing
@@ -76,6 +80,11 @@
 #   a day without polling if the next scheduled time is further away).
 #   Restarting resumes from the saved state; run-issue runs carry on
 #   independently and close their cases in the same state file.
+#
+# Requirements
+#   `gh` signed in, and Conductor 0.1.49 or later run with
+#   COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API for the decision step
+#   (without it every case goes to run-issue).
 #
 # Usage:
 #
@@ -156,7 +165,7 @@ workflow:
       type: string
       required: false
       default: microsoft-decision-1-1
-      description: Copilot decision model (experimental) that reads each redacted evidence bundle first. A confident environment or noise verdict (or a bug in a private workflow) closes the case without starting run-issue. Empty starts run-issue for every case.
+      description: Copilot decision model (experimental) that reads each redacted evidence bundle first. A confident environment or noise verdict (or a bug in a private workflow) closes the case without starting run-issue. Empty starts run-issue for every case. Needs COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in Conductor's environment.
     issue_workflow:
       type: string
       required: false
@@ -289,7 +298,7 @@ agents:
     routes:
       - to: poll_failed
         when: "{{ not output.ok and (output.consecutive_errors | default(5)) >= 5 }}"
-      - to: dispatch
+      - to: pick
         when: "{{ output.ok and (output.dispatch_ready | default(false)) }}"
       - to: $end
         when: "{{ output.should_stop | default(false) }}"
@@ -302,17 +311,17 @@ agents:
       - poll.output.error
     reason: "Run monitor stopped after repeated scan failures: {{ poll.output.error }}"
 
-  - name: dispatch
-    description: Hands each queued problem to a detached run-issue run (closing filed ones, and ones a decision model is sure are not bugs) so polling never waits on a gate
+  - name: pick
+    description: Takes the queued problems, closes ones already filed and builds each one's redacted evidence bundle
     type: script
     command: python3
     timeout: 1800
     input:
       - bootstrap.output
-      - workflow.input.autopilot
       - workflow.input.decision_model
     args:
       - "{{ workflow.dir }}/scripts/dispatch.py"
+      - pick
     stdin: |
       {{ {
         "state_file": bootstrap.output.state_file,
@@ -323,13 +332,73 @@ agents:
         "public_workflows": bootstrap.output.public_workflows,
         "engine_repo": bootstrap.output.engine_repo,
         "workflows_repo": bootstrap.output.workflows_repo,
-        "issue_workflow": bootstrap.output.issue_workflow,
         "max_open_issues": bootstrap.output.max_open_issues,
-        "autopilot": workflow.input.autopilot,
         "decision_model": workflow.input.decision_model
       } | tojson }}
     routes:
+      - to: classify
+        when: "{{ (output.triage | default([]) | length) > 0 }}"
+      - to: dispatch
+
+  - name: dispatch
+    description: Closes the cases a decision model is sure are not bugs and hands the rest to detached run-issue runs, so polling never waits on a gate
+    type: script
+    command: python3
+    timeout: 1800
+    input:
+      - bootstrap.output
+      - pick.output
+      - classify.outputs?
+      - workflow.input.autopilot
+      - workflow.input.decision_model
+    args:
+      - "{{ workflow.dir }}/scripts/dispatch.py"
+      - launch
+    # pick routes here through classify whenever it has cases for it, so
+    # classify's outputs are this round's whenever pick.output.triage is set.
+    stdin: |
+      {{ {
+        "state_file": bootstrap.output.state_file,
+        "registry_root": bootstrap.output.registry_root,
+        "conductor_version": bootstrap.output.conductor_version,
+        "engine_dir": bootstrap.output.engine_dir,
+        "engine_repo": bootstrap.output.engine_repo,
+        "workflows_repo": bootstrap.output.workflows_repo,
+        "issue_workflow": bootstrap.output.issue_workflow,
+        "max_open_issues": bootstrap.output.max_open_issues,
+        "autopilot": workflow.input.autopilot,
+        "decision_model": workflow.input.decision_model,
+        "pick": pick.output,
+        "answers": (classify.outputs if (pick.output.triage | default([]) | length) > 0 else {})
+      } | tojson }}
+    routes:
       - to: poll
+
+for_each:
+  - name: classify
+    type: for_each
+    description: Asks a Copilot decision model what each redacted evidence bundle shows
+    source: pick.output.triage
+    as: item
+    max_concurrent: 4
+    key_by: fp
+    agent:
+      name: classify_case
+      type: decision
+      model: "{{ workflow.input.decision_model }}"
+      timeout_ms: 10000
+      context: "{{ item.context }}"
+      questions:
+        verdict:
+          kind: choice
+          instructions: What does this redacted evidence from a failed or misbehaving workflow run show?
+          options:
+            engine: A defect in the workflow engine itself (engine, providers, CLI, schema validation, routing, events) that other workflows could hit
+            workflow: A defect in the workflow's own YAML, prompts or scripts
+            environment: Local setup, credentials, network, rate limits, a provider outage, a missing tool, or anything specific to this machine
+            noise: Expected behavior, a one-off model quirk with nothing to fix, or too little evidence to act on
+    routes:
+      - to: dispatch
 
 output:
   state_file: "{{ bootstrap.output.state_file }}"

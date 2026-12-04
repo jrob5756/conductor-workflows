@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import unittest
 
 from jinja2 import Environment, StrictUndefined
@@ -32,7 +33,7 @@ class MonitorRoutingTests(Routing, unittest.TestCase):
         cls.document, cls.agents = load("workflow.yaml")
 
     def test_poll_hands_off_queued_problems_before_stopping(self):
-        self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": True, "should_stop": True}), "dispatch")
+        self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": True, "should_stop": True}), "pick")
         self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": False, "should_stop": True}), "$end")
         self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": False, "should_stop": False}), "poll")
         self.assertEqual(self.route("poll", {"ok": False, "consecutive_errors": 1}), "poll")
@@ -41,6 +42,18 @@ class MonitorRoutingTests(Routing, unittest.TestCase):
     def test_the_monitor_never_waits_on_a_model_or_a_human(self):
         self.assertEqual({a.get("type") for a in self.agents.values()}, {"script", "terminate"})
         self.assertEqual(self.agents["dispatch"]["routes"], [{"to": "poll"}])
+        classify = {group["name"]: group for group in self.document["for_each"]}["classify"]
+        self.assertEqual(classify["agent"]["type"], "decision", "sessionless, about a second per case")
+        self.assertLessEqual(classify["agent"]["timeout_ms"], 30000)
+
+    def test_dispatch_reads_classify_only_when_pick_asked_it(self):
+        self.assertEqual(self.route("pick", {"triage": [{"fp": "a"}]}), "classify")
+        self.assertEqual(self.route("pick", {"triage": []}), "dispatch")
+        expression = re.search(r'"answers": (.*?)\n', self.agents["dispatch"]["stdin"]).group(1)
+        render = self.jinja.from_string("{{ " + expression + " | tojson }}")
+        stale = {"outputs": {"old": {"ok": True}}}
+        self.assertEqual(render.render(pick={"output": {"triage": []}}, classify=stale), "{}")
+        self.assertIn("old", render.render(pick={"output": {"triage": [{"fp": "old"}]}}, classify=stale))
 
     def test_poll_waits_in_script_so_idle_cycles_cost_one_iteration(self):
         self.assertNotIn("wait", {agent.get("type") for agent in self.agents.values()})

@@ -221,6 +221,14 @@ class IssueRunTests(unittest.TestCase):
         self.assertEqual(dispatch.closes(public, verdict("environment", 0.6)), "")
         self.assertEqual(dispatch.closes(public, {}), "")
 
+    def test_decision_step_answers_become_verdicts(self):
+        import dispatch
+
+        answer = {"ok": True, "model": "dm-2", "verdict": {"value": "noise", "probabilities": {"noise": 0.91, "engine": 0.09}}}
+        self.assertEqual(dispatch.verdict_from(answer, "dm"), {"verdict": "noise", "probability": 0.91, "model": "dm-2"})
+        self.assertEqual(dispatch.verdict_from({**answer, "ok": False, "error_kind": "refused"}, "dm"), {})
+        self.assertEqual(dispatch.verdict_from({}, "dm"), {})
+
     def test_dispatch_launches_run_issue_up_to_the_cap_and_records_the_run(self):
         import dispatch
         import io
@@ -232,29 +240,43 @@ class IssueRunTests(unittest.TestCase):
             stdout = "Dashboard: http://127.0.0.1:5000\nrun_id: 0a1b2c3d\n"
             stderr = ""
 
+        def run(step, cfg, **kwargs):
+            out = io.StringIO()
+            with mock.patch.object(dispatch, "read_stdin_json", return_value=cfg), \
+                    mock.patch.object(dispatch, "existing_issue", return_value=""), \
+                    mock.patch.object(dispatch, "build_case", side_effect=lambda cfg, fp, sig: {**case, "bundle": fp}), \
+                    redirect_stdout(out), self.assertRaises(SystemExit):
+                step(**kwargs)
+            return json.loads(out.getvalue())
+
         calls = []
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
             state = empty_state()
-            state["queue"] = ["fp1", "fp2"]
+            state["queue"] = ["fp1", "fp2", "fp3", "fp4"]
             state["signatures"] = {fp: {"status": "queued", "count": 1, "occurrences": [{}]} for fp in state["queue"]}
+            state["signatures"]["fp4"]["handoff"] = "engine"
             save_state(state_path, state)
-            cfg = {"state_file": str(state_path), "engine_repo": "o/e", "workflows_repo": "o/w", "max_open_issues": 1,
-                   "issue_workflow": "run-issue", "decision_model": "", "autopilot": False}
-            case = {"kind": "step_failed", "workflow_label": "w", "public": True, "bundle": "b"}
-            out = io.StringIO()
-            with mock.patch.object(dispatch, "read_stdin_json", return_value=cfg), \
-                    mock.patch.object(dispatch, "existing_issue", return_value=""), \
-                    mock.patch.object(dispatch, "build_case", return_value=case), \
-                    redirect_stdout(out), self.assertRaises(SystemExit):
-                dispatch.main(runner=lambda command, **kwargs: calls.append(command) or Proc())
-            result = json.loads(out.getvalue())
+            cfg = {"state_file": str(state_path), "engine_repo": "o/e", "workflows_repo": "o/w", "max_open_issues": 2,
+                   "issue_workflow": "run-issue", "decision_model": "dm", "autopilot": False}
+            case = {"kind": "step_failed", "workflow_label": "w", "public": True}
+            picked = run(dispatch.pick, cfg)
+            self.assertEqual([c["fp"] for c in picked["cases"]], ["fp1", "fp2", "fp3", "fp4"])
+            self.assertEqual([t["fp"] for t in picked["triage"]], ["fp1", "fp2", "fp3"], "a hand-off skips the decision model")
+            noise = {"ok": True, "model": "dm", "verdict": {"value": "noise", "probabilities": {"noise": 0.95}}}
+            answers = {"fp1": noise, "fp2": {"ok": True, "verdict": {"value": "engine", "probabilities": {"engine": 0.9}}},
+                       "fp3": {"ok": False, "error_kind": "timeout"}, "fp4": noise}
+            result = run(dispatch.main, {**cfg, "pick": picked, "answers": answers},
+                         runner=lambda command, **kwargs: calls.append(command) or Proc())
             saved = load_state(state_path)
-        self.assertEqual(len(calls), 1)
-        self.assertIn("fingerprint=fp1", calls[0])
-        self.assertEqual((saved["signatures"]["fp1"]["status"], saved["signatures"]["fp1"]["run_id"]), ("analyzing", "0a1b2c3d"))
-        self.assertEqual(saved["queue"], ["fp2"])
-        self.assertEqual((result["open_issues"], result["queued"]), (1, 1))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("fingerprint=fp2", calls[0])
+        self.assertIn("fingerprint=fp3", calls[1])
+        self.assertEqual(saved["signatures"]["fp1"]["status"], "dismissed")
+        self.assertEqual((saved["signatures"]["fp2"]["status"], saved["signatures"]["fp2"]["run_id"]), ("analyzing", "0a1b2c3d"))
+        self.assertEqual((saved["queue"], saved["signatures"]["fp4"]["status"]), (["fp4"], "queued"))
+        self.assertEqual((result["open_issues"], result["queued"], len(result["dismissed"])), (2, 1, 1))
+        self.assertTrue(result["ok"])
 
 
 class ScheduleWaitTests(unittest.TestCase):

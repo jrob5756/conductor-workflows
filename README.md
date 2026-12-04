@@ -74,14 +74,19 @@ model or a gate, so it keeps watching while a draft waits for you.
   counter instead of reaching the analyst again, and filed issues carry the
   fingerprint so no later run files it twice.
 - **Hand-off**: each queued problem gets its redacted evidence bundle, then a
-  Copilot decision model (`decision_model`, default `microsoft-decision-1-1`,
-  experimental) reads that same bundle. A confident environment problem or noise
-  (or a bug in a private workflow, which is never filed) is closed right there,
-  in under a second and with no chat session. Every other case goes to a
+  Conductor `type: decision` step asks a Copilot decision model
+  (`decision_model`, default `microsoft-decision-1-1`, experimental) what that
+  same bundle shows. A confident environment problem or noise (or a bug in a
+  private workflow, which is never filed) is closed right there, in about a
+  second and with no chat session. Every other case goes to a
   detached `run-issue` run, at most `max_open_issues` (default `3`) at once;
   the rest wait in the queue. A `run-issue` run that ends without a decision
   (you stopped it, or it crashed) is noticed on the next poll and the case is
   queued once more. Set `decision_model=""` to send every case to `run-issue`.
+  Decision steps need Conductor 0.1.49 or later, run with
+  `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`; without the flag every
+  case goes to `run-issue` and dispatch reports the decision model as
+  unavailable.
 - **Analysis** (in `run-issue`): the agent reads only a redacted evidence bundle, plus the
   installed engine source and, for this registry's own workflows, the workflow
   file. It classifies the problem as an `engine` bug (filed in
