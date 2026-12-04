@@ -207,5 +207,138 @@ class ImplementationEscalationTests(unittest.TestCase):
         )
 
 
+class CoderModelPickerTests(unittest.TestCase):
+    LIGHT = "claude-sonnet-5.5"
+    HEAVY = "claude-opus-5.5"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.document = yaml.safe_load(WORKFLOW.read_text())
+        cls.agents = {agent["name"]: agent for agent in cls.document["agents"]}
+        cls.inputs = cls.document["workflow"]["input"]
+        cls.jinja = Environment(undefined=StrictUndefined)
+        cls.jinja.filters["json"] = json.dumps
+
+    def render(self, template, **context):
+        return self.jinja.from_string(template).render(**context)
+
+    def context(self, epic="EPIC-002", decision_model="microsoft-decision-1-1",
+                heavy=HEAVY, **steps):
+        return {
+            "workflow": {"input": {
+                "coder_model": self.LIGHT,
+                "coder_model_heavy": heavy,
+                "decision_model": decision_model,
+            }},
+            "epic_selector": {"output": {
+                "current_epic": epic,
+                "epic_details": "Add a retry queue shared by every worker.",
+                "all_complete": False,
+            }},
+            **steps,
+        }
+
+    def decision(self, ok=True, level="High", p_high=0.9, error_kind=None):
+        output = {"ok": ok, "error_kind": error_kind}
+        if ok:
+            output["complexity"] = {
+                "kind": "score",
+                "level": level,
+                "score": 2 * p_high,
+                "probabilities": {"Low": (1 - p_high) / 2, "Medium": (1 - p_high) / 2,
+                                  "High": p_high},
+            }
+        return {"output": output}
+
+    def choose(self, decision, previous=None, **kwargs):
+        steps = {"epic_complexity": decision}
+        if previous is not None:
+            steps["coder_model_choice"] = {"output": previous}
+        return json.loads(self.render(self.agents["coder_model_choice"]["value"],
+                                      **self.context(**kwargs, **steps)))
+
+    def selector_route(self, context):
+        for route in self.agents["epic_selector"]["routes"]:
+            condition = route.get("when")
+            if condition is None or self.render(
+                condition, output=context["epic_selector"]["output"], **context
+            ).strip() == "True":
+                return route["to"]
+
+    def test_defaults_keep_todays_model_and_escalate_to_opus(self):
+        self.assertEqual(self.inputs["coder_model"]["default"], self.LIGHT)
+        self.assertEqual(self.inputs["coder_model_heavy"]["default"], self.HEAVY)
+        self.assertEqual(self.inputs["decision_model"]["default"], "microsoft-decision-1-1")
+
+    def test_picker_runs_after_selector_and_empty_inputs_disable_it(self):
+        self.assertEqual(self.selector_route(self.context()), "epic_complexity")
+        self.assertEqual(self.selector_route(self.context(decision_model="")), "coder")
+        self.assertEqual(self.selector_route(self.context(heavy="")), "coder")
+        done = self.context()
+        done["epic_selector"]["output"]["all_complete"] = True
+        self.assertEqual(self.selector_route(done), "plan_reviewer")
+        self.assertEqual([r["to"] for r in self.agents["epic_complexity"]["routes"]],
+                         ["coder_model_choice"])
+        self.assertEqual([r["to"] for r in self.agents["coder_model_choice"]["routes"]],
+                         ["coder"])
+
+    def test_decision_context_is_the_selected_epic_as_json(self):
+        step = self.agents["epic_complexity"]
+        self.assertEqual(step["type"], "decision")
+        self.assertEqual(self.render(step["model"], **self.context()), "microsoft-decision-1-1")
+        context = json.loads(self.render(step["context"], **self.context()))
+        self.assertEqual(context, {
+            "epic": "EPIC-002",
+            "epic_details": "Add a retry queue shared by every worker.",
+        })
+        levels = step["questions"]["complexity"]["levels"]
+        self.assertEqual([level["label"] for level in levels], ["Low", "Medium", "High"])
+
+    def test_only_a_confident_high_rating_selects_the_heavy_model(self):
+        for decision, model, reason in (
+            (self.decision(p_high=0.85), self.HEAVY, "P(High) 0.85 >= 0.85"),
+            (self.decision(p_high=0.97), self.HEAVY, "Complexity High"),
+            (self.decision(p_high=0.84), self.LIGHT, "Complexity High (P(High) 0.84 < 0.85)"),
+            (self.decision(level="Medium", p_high=0.2), self.LIGHT, "Complexity Medium"),
+            (self.decision(ok=False, error_kind="notEnabled"), self.LIGHT, "unavailable (notEnabled)"),
+            ({"output": {"ok": True, "error_kind": None}}, self.LIGHT, "unavailable"),
+        ):
+            with self.subTest(decision=decision):
+                choice = self.choose(decision)
+                self.assertEqual(choice["epic"], "EPIC-002")
+                self.assertEqual(choice["model"], model)
+                self.assertIn(reason, choice["reason"])
+                self.assertEqual(choice["choices"], [
+                    {"epic": "EPIC-002", "model": model, "reason": choice["reason"]},
+                ])
+
+    def test_choices_accumulate_one_entry_per_epic(self):
+        first = self.choose(self.decision(), epic="EPIC-001")
+        second = self.choose(self.decision(level="Low", p_high=0.01), previous=first)
+        self.assertEqual([(c["epic"], c["model"]) for c in second["choices"]],
+                         [("EPIC-001", self.HEAVY), ("EPIC-002", self.LIGHT)])
+        summary = self.render(self.document["output"]["coder_model_choices"],
+                              coder_model_choice={"output": second})
+        self.assertEqual(json.loads(summary), second["choices"])
+        self.assertEqual(self.render(self.document["output"]["coder_model_choices"]), "[]")
+
+    def test_coder_and_epic_fixer_keep_the_epics_choice_and_ignore_stale_ones(self):
+        heavy_choice = self.choose(self.decision(), epic="EPIC-001")
+        for name in ("coder", "epic_fixer"):
+            with self.subTest(agent=name):
+                template = self.agents[name]["model"]
+                self.assertIn("coder_model_choice.output?", self.agents[name]["input"])
+                self.assertEqual(self.render(template, **self.context(
+                    epic="EPIC-001", coder_model_choice={"output": heavy_choice},
+                )), self.HEAVY)
+                # The previous epic's choice is never applied to the next one.
+                self.assertEqual(self.render(template, **self.context(
+                    epic="EPIC-002", coder_model_choice={"output": heavy_choice},
+                )), self.LIGHT)
+                # Picker disabled: the choice step never ran.
+                self.assertEqual(self.render(template, **self.context()), self.LIGHT)
+        self.assertEqual(self.agents["fixer"]["model"], self.LIGHT)
+
+
 if __name__ == "__main__":
     unittest.main()

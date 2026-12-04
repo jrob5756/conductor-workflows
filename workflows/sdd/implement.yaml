@@ -51,6 +51,21 @@
 #   committer commits it on the branch with each epic. The workflow never
 #   pushes, opens a pull request, or removes the worktree.
 #
+# Coder model:
+#   Each epic's coder and epic_fixer run on `coder_model` (claude-sonnet-5.5)
+#   unless a Copilot decision model (`epic_complexity`, a sessionless
+#   `type: decision` step that costs ~1-2 s) rates the epic High complexity
+#   with probability >= 0.85; then that epic uses `coder_model_heavy`
+#   (claude-opus-5.5). The choice is made once per epic, right after
+#   epic_selector, and kept for every coder and epic_fixer round of that epic
+#   (`coder_model_choice` records it, keyed on the epic, with the reason). Any
+#   decision failure or a less confident rating keeps `coder_model`. Set
+#   `coder_model_heavy=""` or `decision_model=""` to always use `coder_model`.
+#   The decision API is experimental: Conductor needs
+#   COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in its environment, and
+#   without it every epic uses `coder_model`. The plan-level fixer and the
+#   reviewers keep their fixed models.
+#
 # Usage (run from the repository to change):
 #   conductor run workflows/sdd/implement.yaml --input plan="docs/feature.plan.md"
 #
@@ -70,7 +85,7 @@
 workflow:
   name: implement
   description: Implement a feature based on an implementation plan document in an isolated git worktree, with epic-level and plan-level review and optional human questions from the coder, fixers, and reviewers
-  version: "2.1.0"
+  version: "2.2.0"
   entry_point: worktree_setup
 
   runtime:
@@ -120,12 +135,27 @@ workflow:
       required: false
       default: ""
       description: Branch for the worktree. Defaults to `feature/<plan file stem>`. Ignored when the workflow is launched from inside an existing worktree.
+    coder_model:
+      type: string
+      required: false
+      default: claude-sonnet-5.5
+      description: Model for each epic's coder and epic_fixer, unless the decision model rates the epic High complexity with probability >= 0.85.
+    coder_model_heavy:
+      type: string
+      required: false
+      default: claude-opus-5.5
+      description: Model for the coder and epic_fixer on an epic the decision model confidently rates High complexity (cross-cutting, concurrency, security, data migration or otherwise subtle). Empty always uses coder_model.
+    decision_model:
+      type: string
+      required: false
+      default: microsoft-decision-1-1
+      description: Copilot decision model (experimental) that rates each epic's complexity to pick between coder_model and coder_model_heavy. Empty always uses coder_model. Needs COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in Conductor's environment; without it every epic uses coder_model.
 
   context:
     mode: accumulate
 
   limits:
-    max_iterations: 100
+    max_iterations: 130  # the coder model picker adds two steps per epic
     # timeout_seconds is unlimited by default
 
 agents:
@@ -273,13 +303,73 @@ agents:
     routes:
       - to: plan_reviewer
         when: "{{ output.all_complete }}"
+      - to: epic_complexity
+        when: "{{ (workflow.input.decision_model | length) > 0 and (workflow.input.coder_model_heavy | length) > 0 }}"
+      - to: coder
+
+  - name: epic_complexity
+    type: decision
+    description: Asks a Copilot decision model how complex and risky the selected epic is, to pick the coder model for it
+    model: "{{ workflow.input.decision_model }}"
+    timeout_ms: 10000
+    input:
+      - epic_selector.output
+      - workflow.input.decision_model
+    context: "{{ {'epic': epic_selector.output.current_epic, 'epic_details': epic_selector.output.epic_details[:60000]} | tojson }}"
+    questions:
+      complexity:
+        kind: score
+        instructions: How complex and risky is it for an AI coding agent to implement this epic of a software implementation plan correctly?
+        levels:
+          - label: Low
+            description: A small, local, mechanical change in one or a few files that follows an existing pattern, such as a rename, configuration, a simple field or endpoint, documentation, or straightforward tests.
+          - label: Medium
+            description: A moderate change across several files or modules with ordinary logic and tests, but no tricky invariants, shared state, or hard-to-spot failure modes.
+          - label: High
+            description: A cross-cutting or subtle change, such as concurrency, security or authentication, data or schema migration, persistence formats, public API or protocol changes, performance-critical code, or other risky work whose mistakes are hard to spot in review.
+    routes:
+      - to: coder_model_choice
+
+  # Reached only from epic_complexity, so its output is this epic's. The
+  # coder and epic_fixer use the choice only while its `epic` matches the
+  # selected epic, so a choice can never carry over to the next epic.
+  - name: coder_model_choice
+    type: set
+    description: Picks the coder and epic_fixer model for this epic, escalating to coder_model_heavy only on a confident High complexity rating
+    input:
+      - epic_selector.output
+      - epic_complexity.output
+      - coder_model_choice.output?
+      - workflow.input.coder_model
+      - workflow.input.coder_model_heavy
+    output_type: dict
+    value: |
+      {%- set d = epic_complexity.output -%}
+      {%- set answered = d.ok and d.complexity is defined -%}
+      {%- set p_high = (d.complexity.probabilities | default({})).get('High', 0) if answered else 0 -%}
+      {%- set heavy = answered and p_high >= 0.85 -%}
+      {%- if heavy -%}
+        {%- set reason = 'Complexity High (P(High) %.2f >= 0.85): using coder_model_heavy' | format(p_high) -%}
+      {%- elif answered -%}
+        {%- set reason = 'Complexity %s (P(High) %.2f < 0.85): using coder_model' | format(d.complexity.level, p_high) -%}
+      {%- else -%}
+        {%- set reason = 'Complexity decision unavailable (%s): using coder_model' | format(d.error_kind) -%}
+      {%- endif -%}
+      {%- set choice = {
+        "epic": epic_selector.output.current_epic,
+        "model": workflow.input.coder_model_heavy if heavy else workflow.input.coder_model,
+        "reason": reason
+      } -%}
+      {%- set earlier = coder_model_choice.output.choices if (coder_model_choice is defined and coder_model_choice.output) else [] -%}
+      {{ dict(choice, choices=earlier + [choice]) | tojson }}
+    routes:
       - to: coder
 
   - name: coder
     description: Implements code changes for a single epic
     working_dir: "{{ worktree_setup.output.worktree_path }}"
     max_session_seconds: 28800  # 8 hours; reviewers keep the 1-hour runtime default
-    model: claude-sonnet-5.5
+    model: "{{ coder_model_choice.output.model if (coder_model_choice is defined and coder_model_choice.output and coder_model_choice.output.epic == epic_selector.output.current_epic) else workflow.input.coder_model }}"
     context_tier: long_context
     reasoning:
       effort: high
@@ -288,7 +378,9 @@ agents:
       - worktree_setup.output.worktree_path
       - worktree_setup.output.branch
       - workflow.input.allow_human_escalation?
+      - workflow.input.coder_model
       - epic_selector.output
+      - coder_model_choice.output?
       - coder.output?
       - coder_questions.output?
     system_prompt: |
@@ -898,7 +990,7 @@ agents:
     description: Resolves the epic reviewer's blocking issues with a narrow, fix-only pass instead of re-running the full implementation
     working_dir: "{{ worktree_setup.output.worktree_path }}"
     max_session_seconds: 28800  # 8 hours; reviewers keep the 1-hour runtime default
-    model: claude-sonnet-5.5
+    model: "{{ coder_model_choice.output.model if (coder_model_choice is defined and coder_model_choice.output and coder_model_choice.output.epic == epic_selector.output.current_epic) else workflow.input.coder_model }}"
     context_tier: long_context
     reasoning:
       effort: medium
@@ -907,7 +999,9 @@ agents:
       - worktree_setup.output.worktree_path
       - worktree_setup.output.branch
       - workflow.input.allow_human_escalation?
+      - workflow.input.coder_model
       - epic_selector.output
+      - coder_model_choice.output?
       - coder.output
       - epic_reviewer.output
       - epic_fixer.output?
@@ -1786,4 +1880,5 @@ output:
   plan_review_decision: "{{ plan_reviewer.output.decision if plan_reviewer is defined else '' }}"
   plan_review_suggestions: "{{ plan_reviewer.output.suggestions | json if plan_reviewer is defined else '[]' }}"
   human_questions_answered: "{{ (coder_questions is defined and coder_questions.output.answered_any) or (epic_fixer_questions is defined and epic_fixer_questions.output.answered_any) or (fixer_questions is defined and fixer_questions.output.answered_any) or (epic_reviewer_questions is defined and epic_reviewer_questions.output.answered_any) or (plan_reviewer_questions is defined and plan_reviewer_questions.output.answered_any) }}"
+  coder_model_choices: "{{ coder_model_choice.output.choices | json if coder_model_choice is defined and coder_model_choice.output else '[]' }}"
   iterations: "{{ context.iteration }}"
