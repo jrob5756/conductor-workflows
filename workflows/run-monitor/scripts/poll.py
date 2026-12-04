@@ -24,6 +24,7 @@ from common import (
     run_alive,
     save_state,
     state_lock,
+    supervisor_state,
     to_iso,
     utc_now,
 )
@@ -50,6 +51,9 @@ MAX_OCCURRENCES = 5
 # Statuses that a recurrence puts back in the queue. Everything else (queued,
 # analyzing, filed, dismissed, muted, blocked) only bumps the counter.
 REQUEUE_ON_RECURRENCE = ("new", "skipped", "error")
+# Detectors for a run that failed or died; a supervisor's engine hand-off is one of these, never a
+# cost outlier or schema repair the same run also produced. supervisor-monitor keeps the same list.
+HANDOFF_KINDS = ("step_failed", "workflow_failed", "engine_traceback", "crashed", "stalled")
 
 
 def registered_runs() -> dict[str, int]:
@@ -182,6 +186,36 @@ def reconcile_issue_runs(state: dict, now, alive=run_alive) -> tuple[int, list[s
     return open_runs, notes
 
 
+def handoff_matches(sig: dict, log: str, handoff: dict) -> bool:
+    """Is this case the failure the supervisor handed over? Same run, a failure detector, same step."""
+    return (log in (sig.get("runs") or []) and sig.get("kind") in HANDOFF_KINDS
+            and (not handoff.get("step") or sig.get("step") == handoff["step"]))
+
+
+def adopt_handoffs(state: dict, handoffs: dict, now) -> list[str]:
+    """Take the engine bugs the supervisor left here (keyed by event log).
+
+    Such a case is never handed back to it, and one this monitor already
+    closed without filing it or asking you, before the hand-off arrived, is
+    reopened once. The supervisor checks that each one is filed or put to you.
+    """
+    engine = {log: h for log, h in handoffs.items() if isinstance(h, dict) and h.get("verdict") == "engine"}
+    notes = []
+    for fp, sig in state["signatures"].items():
+        if sig.get("handoff") or not any(handoff_matches(sig, log, h) for log, h in engine.items()):
+            continue
+        sig["handoff"] = "engine"
+        if sig.get("status") in ("dismissed", "blocked", "error"):
+            sig["status"] = "queued"
+            for key in ("reason", "verdict"):
+                sig.pop(key, None)
+            if fp not in state["queue"]:
+                state["queue"].insert(0, fp)
+            state["history"].append({"at": to_iso(now), "fingerprint": fp, "outcome": "handoff_requeued"})
+            notes.append(f"{fp} reopened: the supervisor judged it an engine bug")
+    return notes
+
+
 def health(queued: int) -> dict:
     """Degraded when cases pile up faster than they are analyzed."""
     issues = [f"{queued} problems are waiting for analysis"] if queued > BACKLOG_WARNING else []
@@ -233,6 +267,7 @@ def main() -> None:
                 findings.append({"fingerprint": fp, "kind": occ["kind"], "workflow": occ["workflow"],
                                  "step": occ["step"], "error_type": occ["error_type"],
                                  "status": state["signatures"][fp]["status"]})
+            handed = adopt_handoffs(state, supervisor_state().get("handoffs") or {}, utc_now()) if not dry_run else []
             state["initialized_at"] = state["initialized_at"] or now_iso
             state["session_polls"] = int(state["session_polls"]) + 1
             state["last_poll_session_id"] = session_id
@@ -244,8 +279,8 @@ def main() -> None:
         summary = summarize(found, queued, polls, len(state["queue"]))
         if open_runs:
             summary += f" {open_runs} run-issue run(s) open."
-        if lost:
-            summary += " " + "; ".join(lost) + "."
+        if lost or handed:
+            summary += " " + "; ".join(lost + handed) + "."
         if baseline_only:
             summary = f"Poll #{polls}: baselined existing runs; only runs from now on are analyzed."
         if dry_run:

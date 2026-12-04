@@ -18,7 +18,8 @@
 #     │                     │ fingerprint each problem; recurrences only bump
 #     │                     │ a counter, new problems join the queue. Cases
 #     │                     │ whose run-issue run ended without a decision
-#     │                     │ are queued again (once).
+#     │                     │ are queued again (once), and so are cases a
+#     │                     │ supervisor judged engine bugs (see README).
 #     ├── nothing to hand off ┘
 #     ├── 5 consecutive errors ──→ poll_failed
 #     ↓ queued, below max_open_issues

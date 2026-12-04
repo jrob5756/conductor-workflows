@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import finish_case  # noqa: E402
 import poll  # noqa: E402
-from common import empty_state  # noqa: E402
+from common import empty_state, utc_now  # noqa: E402
 from test_detect import write_log  # noqa: E402
 
 FAILED = [
@@ -120,7 +120,7 @@ if __name__ == "__main__":
 class SupervisorHandOffTests(unittest.TestCase):
     def test_workflow_bugs_go_to_an_active_supervisor_that_watches_them(self):
         import leak_check
-        from common import to_iso, utc_now
+        from common import to_iso
         from datetime import timedelta
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +131,28 @@ class SupervisorHandOffTests(unittest.TestCase):
             stale = utc_now() + timedelta(hours=2)
             self.assertFalse(leak_check.handed_to_supervisor("inbox-monitor", path=path, now=stale))
             self.assertFalse(leak_check.handed_to_supervisor("inbox-monitor", path=Path(tmp) / "missing.json"))
+
+    def test_engine_bugs_the_supervisor_hands_over_are_adopted_and_reopened_once(self):
+        state = empty_state()
+        state["signatures"] = {
+            "closed": {"status": "dismissed", "reason": "handed to the supervisor", "runs": ["a.events.jsonl"],
+                       "kind": "workflow_failed", "step": "poll"},
+            "noise": {"status": "dismissed", "runs": ["a.events.jsonl"], "kind": "parse_recovery", "step": "poll"},
+            "open": {"status": "analyzing", "runs": ["b.events.jsonl"], "kind": "step_failed", "step": ""},
+            "other": {"status": "dismissed", "runs": ["c.events.jsonl"], "kind": "workflow_failed", "step": "poll"},
+        }
+        handoffs = {"a.events.jsonl": {"verdict": "engine", "step": "poll"}, "b.events.jsonl": {"verdict": "engine"}}
+        notes = poll.adopt_handoffs(state, handoffs, utc_now())
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(state["queue"], ["closed"])
+        self.assertEqual(state["signatures"]["closed"]["status"], "queued")
+        self.assertNotIn("reason", state["signatures"]["closed"])
+        self.assertEqual(state["signatures"]["open"]["handoff"], "engine")
+        self.assertEqual(state["signatures"]["open"]["status"], "analyzing")
+        self.assertNotIn("handoff", state["signatures"]["noise"], "the same run's schema repair is another case")
+        self.assertNotIn("handoff", state["signatures"]["other"])
+        state["signatures"]["closed"]["status"] = "dismissed"
+        self.assertEqual(poll.adopt_handoffs(state, handoffs, utc_now()), [], "reopened only once")
 
     def test_backlog_is_reported_as_degraded_health(self):
         self.assertEqual(poll.health(3)["status"], "ok")

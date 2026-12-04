@@ -8,7 +8,8 @@ are open:
 2. build the redacted evidence bundle and the case files;
 3. ask a decision model (experimental, under a second, no chat session)
    what the redacted evidence shows; a confident environment problem or
-   noise, or a bug in a private workflow (never filed), is closed here;
+   noise, or a bug in a private workflow (never filed), is closed here.
+   Skipped for engine bugs the supervisor handed over;
 4. otherwise launch `run-issue` in the background (`conductor run --web-bg`).
    It analyzes the case, drafts the issue and waits at its own gate for as
    long as you take; poll notices when it ends without a decision.
@@ -158,7 +159,7 @@ def main(runner=subprocess.run) -> None:
             errors.append(f"could not prepare {fp}: {type(exc).__name__}: {exc}")
             continue
 
-        reason = closes(case, triage(case, str(cfg.get("decision_model") or "")))
+        reason = "" if sig.get("handoff") else closes(case, triage(case, str(cfg.get("decision_model") or "")))
         if reason:
             update(state_path, fp, "dismissed", status="dismissed", reason=reason, verdict="triage")
             shutil.rmtree(case_dir(state_path, fp), ignore_errors=True)

@@ -263,6 +263,8 @@ def build_bundle(fp: str, sig: dict, occ: dict, run: RunLog | None, start: dict,
         f"{sig.get('first_seen')} and {sig.get('last_seen')}"
         + (f"; workflows: {', '.join(redactor.text(w) if w in cfg['public_workflows'] else '<WORKFLOW>' for w in workflows)}"
            if len(workflows) > 1 else ""),
+        *(["- a local supervisor that fixes this workflow's own code looked first, found nothing to fix there "
+           "and judged it a Conductor engine bug"] if sig.get("handoff") == "engine" else []),
         "",
         "## Signal",
         "",

@@ -104,7 +104,10 @@ model or a gate, so it keeps watching while a draft waits for you.
 - **Supervisor hand-off**: while a supervisor that fixes workflows in place is
   running (one that keeps `~/.conductor/supervisor-monitor/state.json` fresh
   and lists the workflows it watches there), bugs in those workflows are closed
-  as handed off instead of filed. Engine bugs are still filed.
+  as handed off instead of filed. Engine bugs are still filed. The other way,
+  a run the supervisor judged an engine bug (its `handoffs`) skips the
+  decision model, is never handed back, and is reopened once if it was
+  already closed without filing it or asking you.
 - **Schedule**: `schedule` takes a duration (`10m`, polled that long after the
   previous scan) or cron expressions in local time, several joined with `;`.
   The default `*/15 7-22 * * *` scans every 15 minutes from 07:00 to 22:59 and

@@ -141,6 +141,18 @@ def load_state(path: Path) -> dict:
         return empty_state()
 
 
+SUPERVISOR_STATE = Path.home() / ".conductor" / "supervisor-monitor" / "state.json"
+
+
+def supervisor_state(path: Path | None = None) -> dict:
+    """The supervisor-monitor's state (read only), or {} where there is none."""
+    try:
+        data = json.loads((path or SUPERVISOR_STATE).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def write_private(path: Path, text: str) -> None:
     """Atomically write a file readable only by the current user."""
     path.parent.mkdir(parents=True, exist_ok=True)
