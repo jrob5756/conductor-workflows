@@ -137,6 +137,23 @@ class SupervisorHandOffTests(unittest.TestCase):
         self.assertEqual(poll.health(poll.BACKLOG_WARNING + 1)["status"], "degraded")
 
 
+class BootstrapTests(unittest.TestCase):
+    def test_registry_cache_snapshot_without_index_lists_its_workflows_as_public(self):
+        import bootstrap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, name in (("workflows/run-monitor/workflow.yaml", "run-monitor"),
+                              ("workflows/run-monitor/issue.yaml", "run-issue"),
+                              ("workflows/run-monitor/tests/fixture.yaml", "fixture")):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(f"workflow:\n  name: {name}\n")
+            registry_root, public = bootstrap.public_workflows(str(root / "workflows" / "run-monitor"))
+            self.assertEqual(registry_root, str(root.resolve()))
+            self.assertEqual(public, {"run-monitor": "workflows/run-monitor/workflow.yaml",
+                                      "run-issue": "workflows/run-monitor/issue.yaml"})
+
+
 class IssueRunTests(unittest.TestCase):
     def test_lost_issue_runs_are_requeued_once_then_parked(self):
         from datetime import timedelta

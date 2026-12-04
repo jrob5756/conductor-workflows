@@ -83,15 +83,23 @@ def engine_dir() -> str:
 def public_workflows(workflow_dir: str) -> tuple[str, dict[str, str]]:
     """The registry root and its published workflows (name -> path), read from index.yaml.
 
-    Parsed with regular expressions so the monitor needs no YAML library.
+    A Conductor registry cache snapshot holds only `workflows/`, without index.yaml; there every
+    workflow file under `workflows/<dir>/` is one this registry publishes. Parsed with regular
+    expressions so the monitor needs no YAML library.
     """
     root = Path(workflow_dir).resolve().parents[1] if workflow_dir else None
-    index = root / "index.yaml" if root else None
-    if not root or not index or not index.is_file():
+    if not root:
+        return "", {}
+    index = root / "index.yaml"
+    if index.is_file():
+        rels = [m.group(1) for m in re.finditer(r"^\s+path:\s*['\"]?([^'\"\s]+)",
+                                                index.read_text(encoding="utf-8"), re.MULTILINE)]
+    elif (root / "workflows").is_dir():
+        rels = sorted(p.relative_to(root).as_posix() for p in (root / "workflows").glob("*/*.yaml"))
+    else:
         return "", {}
     found: dict[str, str] = {}
-    for match in re.finditer(r"^\s+path:\s*['\"]?([^'\"\s]+)", index.read_text(encoding="utf-8"), re.MULTILINE):
-        rel = match.group(1)
+    for rel in rels:
         target = root / rel
         if not target.is_file():
             continue
