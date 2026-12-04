@@ -20,6 +20,9 @@ class WorkflowRoutingTests(unittest.TestCase):
             self.assertIn("pr_worktree.output.base_sha", agent["input"])
             self.assertIn("{{ pr_worktree.output.base_sha }}", agent["args"])
 
+    MODEL = {"workflow": {"input": {"decision_model": "microsoft-decision-1-1"}}}
+    FOLLOWUP = {"select_review": {"output": {"followup": True}}}
+
     @classmethod
     def setUpClass(cls):
         cls.document = yaml.safe_load(WORKFLOW.read_text())
@@ -98,8 +101,8 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual(self.route("prior_review", {"ok": False}), "cleanup")
         options = self.agents["unchanged_gate"]["options"]
         self.assertEqual([option["route"] for option in options], ["select_review", "cleanup"])
-        self.assertEqual(self.route("select_review", {"followup": True}), "ci_start")
-        self.assertEqual(self.route("select_review", {"followup": False}), "concept_review")
+        self.assertEqual(self.route("select_review", {"followup": True}, **self.MODEL), "ci_start")
+        self.assertEqual(self.route("select_review", {"followup": False}, **self.MODEL), "pr_facts")
 
     def test_account_selection_is_automatic_and_only_errors_prompt(self):
         self.assertEqual(self.route("bootstrap", {"ok": True, "auth_error": False}), "pr_resolver")
@@ -152,7 +155,9 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual(gate["type"], "human_gate")
         self.assertEqual([option["route"] for option in gate["options"]], ["cleanup", "ci_start"])
         self.assertNotIn("code_review", [option["route"] for option in gate["options"]])
-        self.assertEqual(self.route("ci_start", {"ok": True, "auth_error": False}), "followup_review")
+        self.assertEqual(
+            self.route("ci_start", {"ok": True, "auth_error": False}, **self.FOLLOWUP), "followup_review",
+        )
 
     def test_pr_endpoint_and_wrapper_authentication_errors_reach_retry_gate(self):
         for output in (
@@ -189,8 +194,8 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual(self.route("ci_wait", {"ok": False}), "cleanup")
 
     def test_followup_always_starts_and_waits_for_ci(self):
-        self.assertEqual(self.route("select_review", {"followup": True}), "ci_start")
-        self.assertEqual(self.route("ci_start", {"ok": True}), "followup_review")
+        self.assertEqual(self.route("select_review", {"followup": True}, **self.MODEL), "ci_start")
+        self.assertEqual(self.route("ci_start", {"ok": True}, **self.FOLLOWUP), "followup_review")
         self.assertEqual(self.route("ci_start", {"ok": False}), "cleanup")
         self.assertEqual(self.route("followup_review", {"items": []}), "ci_wait")
         self.assertEqual(self.route("ci_wait", {"ok": True}), "build_followup_questions")
@@ -202,7 +207,7 @@ class WorkflowRoutingTests(unittest.TestCase):
         option = next(option for option in self.agents["followup_clear_gate"]["options"]
                       if option["value"] == "full_review")
         self.assertEqual(option["route"], "concept_review")
-        context = {"followup_review": {"output": {}}, "concept_review": {"output": {}}}
+        context = {"followup_review": {"output": {}}, "concept_review": {"output": {}}, **self.FOLLOWUP}
         self.assertEqual(
             self.route("concept_review", {"blocking": [], "verdict": "good_addition"}, **context),
             "ci_start",
@@ -301,6 +306,128 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertNotIn("pr_worktree.output.head_sha", self.agents["author_gate"]["input"])
         self.assertIn("pr_worktree.output.head_sha", self.agents["prior_review"]["input"])
         self.assertIn("pr_worktree.output.worktree_path", self.agents["prior_review"]["input"])
+
+    def render_declared(self, name, field, values):
+        """Render a template with only inputs the step declares, as explicit context mode does."""
+        declared = {reference.rstrip("?") for reference in self.agents[name]["input"]}
+        context = {}
+        for path, value in values.items():
+            self.assertIn(path, declared, f"{name} reads {path} without declaring it")
+            node = context
+            *parents, leaf = path.split(".")
+            for part in parents:
+                node = node.setdefault(part, {})
+            node[leaf] = value
+        return self.jinja.from_string(self.agents[name][field]).render(**context)
+
+    SKIPPED = {
+        "concept_skip.output.skip": True,
+        "concept_skip.output.note": "Concept review skipped: docs_only (decision model, 97%; user-facing 2%).",
+    }
+
+    def test_decision_model_only_classifies_a_first_pass(self):
+        for model in ("", "  "):
+            with self.subTest(model=model):
+                context = {"workflow": {"input": {"decision_model": model}}}
+                self.assertEqual(self.route("select_review", {"followup": False}, **context), "concept_review")
+                self.assertEqual(self.route("select_review", {"followup": True}, **context), "ci_start")
+        self.assertEqual(self.route("select_review", {"followup": True}, **self.MODEL), "ci_start")
+        self.assertEqual(self.route("pr_facts", {"ok": True}), "classify_pr")
+        self.assertEqual(self.route("pr_facts", {"ok": False}), "concept_review")
+        self.assertEqual(self.route("classify_pr", {"ok": False, "error_kind": "notEnabled"}), "concept_skip")
+        self.assertEqual(self.route("concept_skip", {"skip": True}), "ci_start")
+        self.assertEqual(self.route("concept_skip", {"skip": False}), "concept_review")
+        self.assertEqual(self.document["workflow"]["input"]["decision_model"]["default"], "microsoft-decision-1-1")
+        # The follow-up's escape to a full review never asks the decision model.
+        option = next(o for o in self.agents["followup_clear_gate"]["options"] if o["value"] == "full_review")
+        self.assertEqual(option["route"], "concept_review")
+
+    def test_skipped_concept_review_continues_as_a_first_pass(self):
+        first_pass = {"select_review": {"output": {"followup": False}}}
+        self.assertEqual(self.route("ci_start", {"ok": True}, **first_pass), "code_review")
+        self.assertEqual(self.route("ci_wait", {"ok": True}, code_review={"output": {}}), "build_questions")
+
+    def test_decision_step_inputs_render(self):
+        import json
+
+        classify = self.agents["classify_pr"]
+        self.assertEqual(classify["type"], "decision")
+        self.assertEqual(set(classify["questions"]), {"kind", "user_facing"})
+        self.assertEqual(set(classify["questions"]["kind"]["options"]), {
+            "docs_only", "tests_only", "dependency_bump", "ci_or_build", "refactor", "bug_fix", "feature", "other",
+        })
+        self.assertEqual(classify["questions"]["user_facing"]["kind"], "boolean")
+        facts = {"title": "Fix typo", "files": [{"path": "README.md", "added": 1, "deleted": 1}]}
+        rendered = self.render_declared("classify_pr", "context", {"pr_facts.output.context": facts})
+        self.assertEqual(json.loads(rendered), facts)
+        self.assertEqual(
+            self.jinja.from_string(classify["model"]).render(workflow={"input": {"decision_model": " m "}}), "m",
+        )
+        # A checkpoint written before pr_body existed still renders.
+        stdin = self.render_declared("pr_facts", "stdin", {"pr_resolver.output.pr_title": 'Say "hi"'})
+        self.assertEqual(json.loads(stdin), {"title": 'Say "hi"', "body": ""})
+        decision = {"ok": True, "kind": {"value": "docs_only", "probabilities": {"docs_only": 0.9}}}
+        stdin = self.jinja.from_string(self.agents["concept_skip"]["stdin"]).render(
+            classify_pr={"output": decision}, workflow={"input": {"decision_model": "m"}},
+        )
+        self.assertEqual(json.loads(stdin), {"decision": decision, "model": "m"})
+
+    def test_templates_handle_a_skipped_concept_review(self):
+        note = self.SKIPPED["concept_skip.output.note"]
+        pr = {"pr_resolver.output.pr_number": 7, "pr_resolver.output.pr_title": "Fix typo",
+              "pr_resolver.output.pr_url": "url"}
+        cases = {
+            ("comment_writer", "prompt"): {
+                "pr_resolver.output.pr_number": 7, "pr_resolver.output.pr_title": "Fix typo",
+                "apply_triage.output.approved": [{"id": "r1", "severity": "RECOMMENDED", "title": "t",
+                                                  "path": "README.md", "line": 1, "body": "b",
+                                                  "suggestion": "", "guidance": ""}],
+                "apply_triage.output.approved_count": 1, "apply_triage.output.blocking_count": 0,
+                "apply_triage.output.recommended_count": 1,
+            },
+            ("triage", "prompt"): {
+                "pr_resolver.output.pr_number": 7, "pr_resolver.output.pr_title": "Fix typo",
+                "pr_resolver.output.state": "OPEN", "pr_resolver.output.is_draft": False,
+                "pr_resolver.output.notes": "", "build_questions.output.question_count": 1,
+                "build_questions.output.blocking_count": 0, "build_questions.output.recommended_count": 1,
+            },
+            ("review_clear_gate", "prompt"): {
+                "workflow.input.merge": True, "pr_resolver.output.pr_url": "url",
+                "pr_resolver.output.author": "them", "pr_resolver.output.gh_user": "me",
+                "ci_wait.output.summary": "CI passed.",
+            },
+            ("review_posted", "reason"): {
+                "pr_resolver.output.pr_number": 7, "apply_triage.output.approved_count": 1,
+                "apply_triage.output.dropped_count": 0, "apply_triage.output.reclassified_count": 0,
+                "post_review.output.review_url": "url", "post_review.output.inline_posted": 1,
+                "post_review.output.body_count": 0, "post_review.output.posted_count": 1,
+                "post_review.output.error": "", "cleanup_report.output.summary": "Cleanup done.",
+            },
+            ("followup_posted", "reason"): {
+                "pr_resolver.output.pr_number": 7, "post_approval.output.review_url": "url",
+                "cleanup_report.output.summary": "Cleanup done.",
+            },
+            ("no_review", "reason"): {
+                **{k: v for k, v in pr.items() if k != "pr_resolver.output.pr_title"},
+                "cleanup_report.output.summary": "Cleanup done.",
+            },
+        }
+        for (name, field), values in cases.items():
+            with self.subTest(name=name):
+                reviewed = self.render_declared(name, field, values)
+                self.assertNotIn("skipped", reviewed)
+                if name == "comment_writer":
+                    # No concept_review or concept_gate output; the author-facing
+                    # review never says how it was triaged.
+                    self.assertNotIn("Verdict", reviewed)
+                    self.assertNotIn("concept_skip", str(self.agents[name]["input"]))
+                    continue
+                skipped = self.render_declared(name, field, {**values, **self.SKIPPED})
+                self.assertIn(note, skipped)
+                not_skipped = self.render_declared(
+                    name, field, {**values, "concept_skip.output.skip": False, "concept_skip.output.note": ""},
+                )
+                self.assertEqual(not_skipped, reviewed)
 
     def test_concept_pass_does_not_load_broader_review_skill(self):
         concept = self.agents["concept_review"]

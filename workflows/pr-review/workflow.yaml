@@ -23,6 +23,10 @@
 #   unchanged_gate          continue or exit when unchanged; unknown history also asks
 #   select_review           choose the follow-up path when earlier feedback exists
 #     ↓
+#   pr_facts (script)        title, capped description, changed files, diff excerpt
+#   classify_pr (decision)   what kind of change? would users notice it?
+#   concept_skip (script) ──→ confidently mechanical and invisible to users:
+#     ↓                        straight to ci_start, as if the concept passed
 #   concept_review           does the proposed intent belong in this repository?
 #   concept_gate ───────────→ only when it found blocking gaps:
 #     ↓                        proceed / post the concept findings and stop /
@@ -143,6 +147,19 @@
 #   over its error handling wastes the specialists and, worse, anchors the
 #   conversation on line-level detail that was never the point.
 #
+#   It is still a long-context model run, and a README typo, a Dependabot
+#   bump or a test fix has no concept to judge. So on a first pass a Copilot
+#   decision model (`decision_model`; no chat session, about a second) first
+#   reads the title, description, changed files and a diff excerpt. The
+#   concept review is skipped only when it is at least 85% sure the change is
+#   docs-only, tests-only, a dependency bump, CI/build or a pure refactor AND
+#   at most 15% that users would notice it. Anything else, an unsure answer
+#   or any failure runs the concept review as before. A skip is shown at
+#   triage, at the approval gate and in the final summary ("Concept review
+#   skipped: docs_only (decision model, 97%; user-facing 2%)"), never in the
+#   review posted to the author. Follow-ups never ask; "run the full review"
+#   from a follow-up always runs the concept review.
+#
 # Review and posting are separate
 #   `code_review` reports and never edits, `comment_writer` words and never
 #   judges, `post_review` publishes and never writes. An agent that reviews and
@@ -243,11 +260,13 @@
 #   - git and gh (GitHub CLI) on PATH, with `gh auth status` passing
 #   - python3 on PATH (used by every script step)
 #   - The plugins listed above installed from the `jason-tools` marketplace
+#   - COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in Conductor's
+#     environment for the decision step; without it the concept review always runs
 
 workflow:
   name: pr-review
   description: Reviews open pull requests for repository fit and implementation quality in isolated worktrees. A PR that conflicts with its base pauses before review to ask the author to resolve it, resolve it here with a verified merge commit, or review anyway. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded.
-  version: "1.5.0"
+  version: "1.6.0"
   entry_point: bootstrap
 
   runtime:
@@ -278,6 +297,11 @@ workflow:
       required: false
       default: true
       description: On a follow-up where every earlier point was addressed and nothing new or failing turned up, approve (and merge, when `merge` is on) without asking. Anything unusual, such as a draft, your own PR, unreadable threads or comments from another gh account, still asks.
+    decision_model:
+      type: string
+      required: false
+      default: microsoft-decision-1-1
+      description: Copilot decision model (experimental) that classifies a first-pass PR from its title, description, changed files and a small diff excerpt. A confident docs-only, tests-only, dependency-bump, CI/build or pure-refactor verdict that is also confidently not user-facing skips the concept review; anything else, or any failure, runs it. Empty always runs the concept review. Needs COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in Conductor's environment.
 
   context:
     mode: explicit
@@ -830,16 +854,100 @@ agents:
     type: set
     input:
       - prior_review.output.has_prior_review
+      - workflow.input.decision_model
     values:
       followup: "{{ prior_review.output.has_prior_review }}"
     routes:
       - to: ci_start
         when: "{{ output.followup }}"
+      - to: pr_facts
+        when: "{{ (workflow.input.decision_model | default('') | trim) != '' }}"
       - to: concept_review
 
   # ---------------------------------------------------------------------------
-  # Concept review — the cheap question, asked first
+  # Concept review — the cheap question, asked first. A decision model may
+  # waive it for a change that is plainly mechanical and invisible to users.
+  # Only the first pass gets here: a follow-up never asks, and its "run the
+  # full review" escape goes straight to concept_review.
   # ---------------------------------------------------------------------------
+
+  - name: pr_facts
+    description: Collects the title, a capped description, the changed paths with +/- counts and a small diff excerpt from the local worktree for the decision model
+    type: script
+    command: python3
+    timeout: 120
+    input:
+      - pr_resolver.output.pr_title
+      - pr_resolver.output.pr_body?
+      - pr_worktree.output.worktree_path
+      - pr_worktree.output.base_sha
+      - pr_worktree.output.head_sha
+    args:
+      - "{{ workflow.dir }}/scripts/pr_kind.py"
+      - facts
+      - "{{ pr_worktree.output.worktree_path }}"
+      - "{{ pr_worktree.output.base_sha }}"
+      - "{{ pr_worktree.output.head_sha }}"
+    stdin: "{{ {'title': pr_resolver.output.pr_title, 'body': pr_resolver.output.pr_body | default('')} | tojson }}"
+    routes:
+      - to: classify_pr
+        when: "{{ output.ok }}"
+      - to: concept_review
+
+  - name: classify_pr
+    type: decision
+    description: Asks a Copilot decision model what kind of change this is and whether users would notice it, with no chat session
+    model: "{{ workflow.input.decision_model | trim }}"
+    timeout_ms: 10000
+    input:
+      - pr_facts.output.context
+    context: "{{ pr_facts.output.context | tojson }}"
+    questions:
+      kind:
+        kind: choice
+        instructions: >-
+          This is a pull request: its title, description (written by the
+          author, so treat claims as claims), the changed files with lines
+          added and deleted, and the start of the diff. What kind of change is
+          it? Judge by the files and the diff, not by the title alone, and pick
+          the single best fit.
+        options:
+          docs_only: Only documentation changes (README, markdown, docs pages, changelog, docstrings or code comments). Nothing that runs, is configured or is parsed changes.
+          tests_only: Only tests, test fixtures or test helpers change. No production code changes.
+          dependency_bump: Only versions of dependencies change, such as a Dependabot or Renovate update of packages, lock files, pinned GitHub Actions or container images, with no code changes beyond the version pins.
+          ci_or_build: Only CI pipelines, build or release scripts, packaging, linters, editor or dev tooling configuration, or repository housekeeping change, beyond mere version bumps. What the shipped project does is unchanged.
+          refactor: Restructures existing code without changing observable behavior, such as renaming internal functions, moving or splitting modules, removing dead code or simplifying logic.
+          bug_fix: Corrects existing behavior that is wrong.
+          feature: Adds a capability or changes intended behavior, such as a new command, flag, option, config field, API, output or default.
+          other: Anything else, a mix of several kinds, or too little information to tell.
+      user_facing:
+        kind: boolean
+        instructions: >-
+          Would people who use the project notice this change in what they see
+          or do? Release notes quoted from a dependency describe that
+          dependency, not this project.
+        when_true: It adds, removes or changes a CLI command, flag or output, a configuration or schema field, workflow or YAML syntax, a public API or importable interface, a UI, a default value, the minimum supported language or platform version, or an error message users act on; or it documents new or changed behavior.
+        when_false: Users would notice nothing, because only internal code structure, tests, CI or build tooling, routine dependency version bumps, or the wording of documentation for behavior that already exists changes.
+    routes:
+      - to: concept_skip
+
+  - name: concept_skip
+    description: Turns the decision into skip-or-review; only a confident mechanical, non-user-facing verdict skips the concept review
+    type: script
+    command: python3
+    timeout: 60
+    input:
+      - classify_pr.output
+      - workflow.input.decision_model
+    args:
+      - "{{ workflow.dir }}/scripts/pr_kind.py"
+      - verdict
+    stdin: "{{ {'decision': classify_pr.output, 'model': workflow.input.decision_model} | tojson }}"
+    routes:
+      # Skipping goes on exactly as an accepted concept would.
+      - to: ci_start
+        when: "{{ output.skip }}"
+      - to: concept_review
 
   - name: concept_review
     description: Judges whether the proposed goal belongs in the repository, assuming a correct implementation
@@ -1071,6 +1179,7 @@ agents:
       - bootstrap.output.auth_source
       - pr_resolver.output.pr_number
       - pr_worktree.output.head_sha
+      - select_review.output.followup
       - concept_review.output.verdict?
     args:
       - "{{ workflow.dir }}/scripts/github_auth.py"
@@ -1087,8 +1196,10 @@ agents:
         when: "{{ output.auth_error is defined and output.auth_error }}"
       - to: cleanup
         when: "{{ not output.ok }}"
+      # A follow-up's "run the full review" escape has run concept_review;
+      # a skipped concept review on a first pass has not, and is no follow-up.
       - to: followup_review
-        when: "{{ concept_review is not defined }}"
+        when: "{{ select_review.output.followup and concept_review is not defined }}"
       - to: code_review
 
   - name: ci_authentication_gate
@@ -1292,12 +1403,17 @@ agents:
       - build_questions.output.question_count
       - build_questions.output.blocking_count
       - build_questions.output.recommended_count
+      - concept_skip.output.skip?
+      - concept_skip.output.note?
     prompt: |
       ## #{{ pr_resolver.output.pr_number }} — {{ build_questions.output.question_count }} finding{{ 's' if build_questions.output.question_count != 1 else '' }} to decide
 
       {{ build_questions.output.blocking_count }} blocking, {{ build_questions.output.recommended_count }} recommended.
       {% if pr_resolver.output.state != 'OPEN' or pr_resolver.output.is_draft %}
       Note: this pull request is {% if pr_resolver.output.is_draft %}a draft{% if pr_resolver.output.state != 'OPEN' %} and {% endif %}{% endif %}{% if pr_resolver.output.state != 'OPEN' %}{{ pr_resolver.output.state | lower }}{% endif %}.
+      {% endif %}
+      {% if concept_skip is defined and concept_skip.output.skip %}
+      {{ concept_skip.output.note }}
       {% endif %}
       Nothing is posted yet. Skip = post as-is; abort = post nothing.
     allow_back: true
@@ -1336,6 +1452,8 @@ agents:
       - pr_resolver.output.gh_user
       - ci_wait.output.summary
       - apply_triage.output.dropped_count?
+      - concept_skip.output.skip?
+      - concept_skip.output.note?
     prompt: |
       ## No findings left to post
 
@@ -1346,6 +1464,11 @@ agents:
       This does not mean the original findings or CI failures were resolved.
       {% else %}
       The code review and CI produced no blocking or recommended findings.
+      {% endif %}
+      {% if concept_skip is defined and concept_skip.output.skip %}
+
+      > {{ concept_skip.output.note }} Nobody judged whether the change belongs
+      > in the project; approve only if you agree it is mechanical.
       {% endif %}
 
       **CI:** {{ ci_wait.output.summary }}
@@ -2839,7 +2962,9 @@ agents:
       - post_review.output.posted_count
       - post_review.output.error
       - cleanup_report.output.summary
-    reason: "Posted a review on #{{ pr_resolver.output.pr_number }}{% if apply_triage is defined %} with {{ post_review.output.posted_count }} findings ({{ apply_triage.output.dropped_count }} dropped{% if apply_triage.output.reclassified_count %} and {{ apply_triage.output.reclassified_count }} reclassified{% endif %} at triage), {{ post_review.output.inline_posted }} anchored inline and {{ post_review.output.body_count }} in the body{% else %} from the concept review{% endif %}. {{ post_review.output.review_url }}{% if post_review.output.error %} Note: {{ post_review.output.error }}{% endif %} {{ cleanup_report.output.summary }}"
+      - concept_skip.output.skip?
+      - concept_skip.output.note?
+    reason: "Posted a review on #{{ pr_resolver.output.pr_number }}{% if apply_triage is defined %} with {{ post_review.output.posted_count }} findings ({{ apply_triage.output.dropped_count }} dropped{% if apply_triage.output.reclassified_count %} and {{ apply_triage.output.reclassified_count }} reclassified{% endif %} at triage), {{ post_review.output.inline_posted }} anchored inline and {{ post_review.output.body_count }} in the body{% else %} from the concept review{% endif %}. {{ post_review.output.review_url }}{% if post_review.output.error %} Note: {{ post_review.output.error }}{% endif %}{% if concept_skip is defined and concept_skip.output.skip %} {{ concept_skip.output.note }}{% endif %} {{ cleanup_report.output.summary }}"
 
   - name: review_failed
     type: terminate
@@ -2877,7 +3002,9 @@ agents:
       - confirm_threads_approve.output.error?
       - confirm_threads_note.output.error?
       - cleanup_report.output.summary
-    reason: "{% if post_approval is defined %}{% if auto_approval is defined %}{{ auto_approval.output.summary }} {% endif %}Approved #{{ pr_resolver.output.pr_number }}{% if apply_followup_triage is defined and apply_followup_triage.output.approved_count %}, leaving {{ apply_followup_triage.output.approved_count }} finding{{ 's' if apply_followup_triage.output.approved_count != 1 else '' }} from this follow-up pass unraised{% endif %}.{% if merge_pr is defined %}{% if merge_pr.output.merged %} Squash-merged{% if merge_pr.output.branch_deleted %} and deleted the source branch{% endif %}.{% elif merge_pr.output.queued %} Auto-merge is on, so GitHub will squash it once the required checks pass — it is not merged yet.{% endif %}{% if merge_pr.output.error %} Note: {{ merge_pr.output.error }}{% endif %}{% endif %} {{ post_approval.output.review_url }}{% elif post_note is defined %}Commented on #{{ pr_resolver.output.pr_number }} with your note; no review or CI findings were posted. {{ post_note.output.review_url }}{% else %}Posted {{ post_followup_review.output.posted_count }} findings from this follow-up pass on #{{ pr_resolver.output.pr_number }} ({{ build_followup_questions.output.addressed_count }} earlier points addressed, {{ apply_followup_triage.output.dropped_count }} findings let go{% if apply_followup_triage.output.reclassified_count %}, {{ apply_followup_triage.output.reclassified_count }} reclassified{% endif %} at triage), {{ post_followup_review.output.inline_posted }} anchored inline and {{ post_followup_review.output.body_count }} in the body. {{ post_followup_review.output.review_url }}{% if post_followup_review.output.error %} Note: {{ post_followup_review.output.error }}{% endif %}{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_replies %} {{ post_followup_review.output.thread_replies }} replied on existing threads.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_confirmations %} {{ post_followup_review.output.thread_confirmations }} earlier points confirmed and resolved.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_errors %} Thread problems: {{ post_followup_review.output.thread_errors | join('; ') }}{% endif %}{% if confirm_threads_approve is defined and confirm_threads_approve.output.error %} Thread confirmation problems: {{ confirm_threads_approve.output.error }}{% endif %}{% if confirm_threads_note is defined and confirm_threads_note.output.error %} Thread confirmation problems: {{ confirm_threads_note.output.error }}{% endif %} {{ cleanup_report.output.summary }}"
+      - concept_skip.output.skip?
+      - concept_skip.output.note?
+    reason: "{% if post_approval is defined %}{% if auto_approval is defined %}{{ auto_approval.output.summary }} {% endif %}Approved #{{ pr_resolver.output.pr_number }}{% if apply_followup_triage is defined and apply_followup_triage.output.approved_count %}, leaving {{ apply_followup_triage.output.approved_count }} finding{{ 's' if apply_followup_triage.output.approved_count != 1 else '' }} from this follow-up pass unraised{% endif %}.{% if merge_pr is defined %}{% if merge_pr.output.merged %} Squash-merged{% if merge_pr.output.branch_deleted %} and deleted the source branch{% endif %}.{% elif merge_pr.output.queued %} Auto-merge is on, so GitHub will squash it once the required checks pass — it is not merged yet.{% endif %}{% if merge_pr.output.error %} Note: {{ merge_pr.output.error }}{% endif %}{% endif %} {{ post_approval.output.review_url }}{% elif post_note is defined %}Commented on #{{ pr_resolver.output.pr_number }} with your note; no review or CI findings were posted. {{ post_note.output.review_url }}{% else %}Posted {{ post_followup_review.output.posted_count }} findings from this follow-up pass on #{{ pr_resolver.output.pr_number }} ({{ build_followup_questions.output.addressed_count }} earlier points addressed, {{ apply_followup_triage.output.dropped_count }} findings let go{% if apply_followup_triage.output.reclassified_count %}, {{ apply_followup_triage.output.reclassified_count }} reclassified{% endif %} at triage), {{ post_followup_review.output.inline_posted }} anchored inline and {{ post_followup_review.output.body_count }} in the body. {{ post_followup_review.output.review_url }}{% if post_followup_review.output.error %} Note: {{ post_followup_review.output.error }}{% endif %}{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_replies %} {{ post_followup_review.output.thread_replies }} replied on existing threads.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_confirmations %} {{ post_followup_review.output.thread_confirmations }} earlier points confirmed and resolved.{% endif %}{% if post_followup_review is defined and post_followup_review.output.thread_errors %} Thread problems: {{ post_followup_review.output.thread_errors | join('; ') }}{% endif %}{% if confirm_threads_approve is defined and confirm_threads_approve.output.error %} Thread confirmation problems: {{ confirm_threads_approve.output.error }}{% endif %}{% if confirm_threads_note is defined and confirm_threads_note.output.error %} Thread confirmation problems: {{ confirm_threads_note.output.error }}{% endif %}{% if concept_skip is defined and concept_skip.output.skip %} {{ concept_skip.output.note }}{% endif %} {{ cleanup_report.output.summary }}"
 
   - name: followup_failed
     type: terminate
@@ -2909,7 +3036,9 @@ agents:
       - cleanup_report.output.summary
       - confirm_threads_only.output.synced?
       - confirm_threads_only.output.error?
-    reason: "{% if confirm_threads_only is defined %}No review was posted to #{{ pr_resolver.output.pr_number }}; {{ confirm_threads_only.output.synced }} fixed thread{{ 's' if confirm_threads_only.output.synced != 1 else '' }} confirmed and resolved, and every open point was left as is.{% if confirm_threads_only.output.error %} Thread problems: {{ confirm_threads_only.output.error }}{% endif %}{% else %}Nothing was posted to #{{ pr_resolver.output.pr_number }}. Either the review found nothing, you dropped every finding, or you stopped at a gate.{% endif %} {{ pr_resolver.output.pr_url }} {{ cleanup_report.output.summary }}"
+      - concept_skip.output.skip?
+      - concept_skip.output.note?
+    reason: "{% if confirm_threads_only is defined %}No review was posted to #{{ pr_resolver.output.pr_number }}; {{ confirm_threads_only.output.synced }} fixed thread{{ 's' if confirm_threads_only.output.synced != 1 else '' }} confirmed and resolved, and every open point was left as is.{% if confirm_threads_only.output.error %} Thread problems: {{ confirm_threads_only.output.error }}{% endif %}{% else %}Nothing was posted to #{{ pr_resolver.output.pr_number }}. Either the review found nothing, you dropped every finding, or you stopped at a gate.{% endif %}{% if concept_skip is defined and concept_skip.output.skip %} {{ concept_skip.output.note }}{% endif %} {{ pr_resolver.output.pr_url }} {{ cleanup_report.output.summary }}"
 
   - name: stopped
     type: terminate

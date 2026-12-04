@@ -195,13 +195,14 @@ contains both sides, has no conflict markers and merges cleanly, then pushes it
 without force. On a fork this needs "Allow edits by maintainers". The review then
 restarts on the new head. A failed attempt pushes nothing and returns to the gate.
 
-Three inputs control repository-specific policy without changing the workflow:
+Four inputs control repository-specific policy without changing the workflow:
 
 | Input | Default | Behavior |
 |-------|---------|----------|
 | `ignored_checks` | `["license/cla"]` | Exact, case-sensitive PR check names excluded from review-time waiting and findings. Pass `[]` to inspect every check, or a different array to replace the default. Exclusions are disclosed in the CI summary. |
 | `merge` | `true` | Approving also squash-merges the reviewed head once a fresh readiness check passes; if something blocks it, a gate shows the blockers and lets you recheck. Set `false` to finish after review/approval and cleanup, without merge checks or merging. |
 | `auto_approve` | `true` | On a follow-up where every earlier point was addressed and nothing new or failing turned up, approve (and merge, with `merge=true`) without asking. A draft, your own PR, unreadable threads or older comments, or a review left under another `gh` account still asks. Set `false` to always ask. |
+| `decision_model` | `microsoft-decision-1-1` | Copilot decision model that may skip the concept review on a first pass (see below). Pass an empty string to always run it. |
 
 ```bash
 conductor run pr-review@public --input pr=572 --input merge=false
@@ -220,6 +221,19 @@ an immediate failure or an assumption that no CI exists. External checks and
 required checks are inspected too. If enabled workflows exist but their
 applicability cannot be established, the workflow reports that uncertainty
 rather than claiming CI passed.
+
+On a first pass, a Copilot decision model reads the PR title, a capped
+description, the changed files with their line counts and a short diff
+excerpt, and answers two questions: what kind of change it is, and whether
+users would notice it. When it is at least 85% sure the change is docs-only,
+tests-only, a dependency bump, CI/build or a pure refactor, and at most 15%
+that it is user-facing, the concept review is skipped and the code review
+starts directly. The skip is shown at triage, at the approval gate and in the
+final summary (for example `Concept review skipped: docs_only (decision model,
+97%; user-facing 2%).`), never in the posted review. Anything else, including
+any decision failure, runs the concept review as before; follow-ups never
+skip it. The decision step needs `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`
+in Conductor's environment; without it the concept review always runs.
 
 Findings retain identities through triage, wording, and publication. Current
 CI results supersede earlier CI assessments; review summaries do not count as
