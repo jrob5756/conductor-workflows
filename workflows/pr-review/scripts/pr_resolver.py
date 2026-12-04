@@ -40,7 +40,8 @@ def main(argv: list[str]) -> None:
             pr = query(["api", f"repos/{nwo}/pulls/{number}"], env)
             result.update({
                 "found": True, "pr_number": pr["number"], "pr_title": pr["title"],
-                "pr_url": pr["html_url"], "gh_user": login, "author": pr["user"]["login"],
+                "pr_url": pr["html_url"], "pr_body": pr.get("body") or "",
+                "gh_user": login, "author": pr["user"]["login"],
                 "base_ref": pr["base"]["ref"],
                 "state": "MERGED" if pr["merged"] else str(pr["state"]).upper(),
                 "is_draft": pr["draft"],
