@@ -22,8 +22,16 @@
 #     │  route by verdict; scan draft for personal data
 #     ├── leaked (≤3 drafts) ────┤
 #     ├── still leaking / private workflow ──→ $end
-#     ├── autopilot ──→ file_issue ──→ $end
 #     ↓                          │
+#   semantic_check (decision)    │  skipped when decision_model is empty
+#     │  does the draft (title and body only) reveal
+#     │  a person, internal project, customer, host or secret?
+#     ↓                          │
+#   semantic_verdict (script)    │
+#     ├── likely (≤3 drafts) ────┤  counted with leak_check's drafts
+#     ├── still flagged ──→ $end │
+#     ├── autopilot ──→ file_issue ──→ $end
+#     ↓                          │  (unavailable: carry on, noted in state)
 #   issue_gate (human)           │
 #     ├── revise ──→ revise_case ┘
 #     ├── skip / mute ──→ close_case ──→ $end
@@ -87,12 +95,17 @@ workflow:
       required: false
       default: false
       description: File clean, medium- or high-confidence drafts without the human gate; low-confidence drafts are skipped.
+    decision_model:
+      type: string
+      required: false
+      default: microsoft-decision-1-1
+      description: Copilot decision model (experimental) that reads each draft the leak check passed (its title and body only) for anything personal or private the patterns miss. run-monitor passes its own setting. Empty skips this check. Needs COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API in Conductor's environment.
 
   context:
     mode: explicit
 
   limits:
-    max_iterations: 40
+    max_iterations: 60
 
 agents:
   - name: prepare
@@ -130,6 +143,7 @@ agents:
       - workflow.input.engine_repo
       - workflow.input.workflows_repo
       - leak_check.output?
+      - semantic_verdict.output?
       - revise_case.output?
     system_prompt: |
       You triage problems that a monitor detected in local Conductor workflow
@@ -232,6 +246,16 @@ agents:
       - it contained a {{ kind }}; remove it or replace it with a placeholder
       {% endfor %}
       {% endif %}
+      {% if semantic_verdict is defined and leak_check is defined and semantic_verdict.output.flagged
+            and semantic_verdict.output.case_id == prepare.output.case_id
+            and semantic_verdict.output.attempt == leak_check.output.attempt %}
+
+      ## Your previous draft was rejected
+
+      A privacy review found it likely reveals {{ semantic_verdict.output.kind_text }}.
+      Find it in the title and body and remove it, or describe it in generic
+      terms. Keep only what the bug itself needs.
+      {% endif %}
       {% if revise_case is defined and revise_case.output.case_id == prepare.output.case_id and revise_case.output.feedback %}
 
       ## Reviewer feedback on your last draft
@@ -297,6 +321,7 @@ agents:
       - prepare.output.fingerprint
       - analyst.output
       - workflow.input.autopilot
+      - workflow.input.decision_model
     args:
       - "{{ workflow.dir }}/scripts/leak_check.py"
     stdin: |
@@ -306,7 +331,89 @@ agents:
         "workflows_repo": workflow.input.workflows_repo,
         "fingerprint": prepare.output.fingerprint,
         "autopilot": workflow.input.autopilot,
+        "decision_model": workflow.input.decision_model,
         "draft": analyst.output
+      } | tojson }}
+    routes:
+      - to: analyst
+        when: "{{ output.retry }}"
+      - to: $end
+        when: "{{ output.blocked }}"
+      - to: semantic_check
+        when: "{{ output.semantic | default(false) }}"
+      - to: file_issue
+        when: "{{ output.auto_file }}"
+      - to: close_case
+        when: "{{ output.auto_skip }}"
+      - to: issue_gate
+
+  # Sees only the draft's title and body, which are about to be posted
+  # publicly anyway: never the evidence bundle or the values redacted from it.
+  - name: semantic_check
+    description: Asks a Copilot decision model whether a draft the pattern scan passed still reveals anything personal or private
+    type: decision
+    model: "{{ workflow.input.decision_model }}"
+    timeout_ms: 10000
+    input:
+      - workflow.input.decision_model
+      - workflow.input.engine_repo
+      - workflow.input.workflows_repo
+      - analyst.output.title
+      - analyst.output.body
+    context: |
+      Title: {{ analyst.output.title }}
+
+      {{ analyst.output.body }}
+    questions:
+      private:
+        kind: boolean
+        instructions: >-
+          This is a draft GitHub issue about a bug in a public open-source tool, about to be posted publicly.
+          Does it reveal anything personal or private: a person's name or handle, an internal or confidential
+          project, product or codename, a customer, a private repository or URL, a machine or host name, an
+          internal company process, or a secret?
+        when_true: >-
+          It names a specific person (even only as a username or as the owner of a machine or account), an
+          internal project, product, codename, team or process, a customer, a private repository, URL, machine
+          or host, or contains a credential.
+        when_false: >-
+          It describes only the software's behavior in generic terms. Public projects and tools (Conductor,
+          GitHub, Copilot, Python), the public repositories {{ workflow.input.engine_repo }} and
+          {{ workflow.input.workflows_repo }} (owner names included), their source files, versions, error
+          messages, and placeholders in angle brackets such as <PATH>, <USER> or <WORKFLOW> (values already
+          removed) are fine.
+      kind:
+        kind: choice
+        instructions: If this issue text reveals something personal or private, what is it most likely to be?
+        options:
+          person: A person's real name, username, handle or email address
+          internal_project: An internal or confidential project, product, codename, team or company process
+          customer: A customer, client or partner organization
+          private_location: A private repository, an internal URL, or a machine or host name
+          secret: A password, token, key or other credential
+          none: Nothing personal or private, only generic public information
+    routes:
+      - to: semantic_verdict
+
+  - name: semantic_verdict
+    description: Sends a draft the decision model flags back to the analyst by kind only, within the same three drafts, or passes it on
+    type: script
+    command: python3
+    timeout: 60
+    input:
+      - workflow.input.state_file
+      - prepare.output.fingerprint
+      - leak_check.output
+      - semantic_check.output
+    args:
+      - "{{ workflow.dir }}/scripts/leak_check.py"
+      - semantic
+    stdin: |
+      {{ {
+        "state_file": workflow.input.state_file,
+        "fingerprint": prepare.output.fingerprint,
+        "check": leak_check.output,
+        "decision": semantic_check.output
       } | tojson }}
     routes:
       - to: analyst
@@ -326,6 +433,7 @@ agents:
       - prepare.output
       - analyst.output
       - leak_check.output
+      - semantic_verdict.output?
     prompt: |
       ## Run issue: {{ prepare.output.kind | replace('_', ' ') }} in {{ prepare.output.workflow_label }}
 
@@ -341,6 +449,8 @@ agents:
       Filing **opens a new issue in** [{{ leak_check.output.target_repo }}](https://github.com/{{ leak_check.output.target_repo }}/issues)
       {% endif %}
       — a public repository. Read the draft for anything personal or private first.
+
+      Semantic leak check: {% if semantic_verdict is defined and semantic_verdict.output.attempt == leak_check.output.attempt %}{{ semantic_verdict.output.label }}{% else %}off{% endif %}
 
       ---
 

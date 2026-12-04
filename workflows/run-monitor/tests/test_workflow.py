@@ -88,10 +88,17 @@ class IssueRoutingTests(Routing, unittest.TestCase):
         self.assertEqual(self.route("leak_check", {**base, "auto_file": True}), "file_issue")
         self.assertEqual(self.route("leak_check", {**base, "auto_skip": True}), "close_case")
         self.assertEqual(self.route("leak_check", base), "issue_gate")
+        self.assertEqual(self.route("leak_check", {**base, "semantic": True, "auto_file": True}), "semantic_check")
+        self.assertEqual(self.agents["semantic_check"]["routes"], [{"to": "semantic_verdict"}])
+        self.assertEqual(self.route("semantic_verdict", {**base, "retry": True}), "analyst")
+        self.assertEqual(self.route("semantic_verdict", {**base, "blocked": True}), "$end")
+        self.assertEqual(self.route("semantic_verdict", {**base, "auto_file": True}), "file_issue")
+        self.assertEqual(self.route("semantic_verdict", {**base, "auto_skip": True}), "close_case")
+        self.assertEqual(self.route("semantic_verdict", base), "issue_gate")
         routes_to_file = {a for a, spec in self.agents.items()
                           if any(r["to"] == "file_issue" for r in spec.get("routes", []))}
         gate_routes = {o["route"] for o in self.agents["issue_gate"]["options"]}
-        self.assertEqual(routes_to_file, {"leak_check"})
+        self.assertEqual(routes_to_file, {"leak_check", "semantic_verdict"})
         self.assertEqual(gate_routes, {"file_issue", "revise_case", "close_case"})
 
     def test_every_case_outcome_ends_the_run(self):
@@ -110,6 +117,49 @@ class IssueRoutingTests(Routing, unittest.TestCase):
         for field in ("system_prompt", "prompt"):
             self.jinja.from_string(analyst[field]).render(**context)
         self.assertFalse([ref for ref in analyst["input"] if ref.startswith("bootstrap.")])
+
+    def test_the_semantic_check_sees_only_the_draft(self):
+        semantic = self.agents["semantic_check"]
+        self.assertEqual(semantic["type"], "decision")
+        self.assertFalse([ref for ref in semantic["input"] if not ref.startswith(("workflow.input.", "analyst.output."))])
+        self.assertEqual({ref for ref in semantic["input"] if ref.startswith("analyst.")},
+                         {"analyst.output.title", "analyst.output.body"})
+        self.assertLessEqual(semantic["timeout_ms"], 30000)
+
+    def test_the_analyst_hears_only_the_latest_drafts_semantic_rejection(self):
+        prompt = self.jinja.from_string(self.agents["analyst"]["prompt"])
+        context = {
+            "workflow": {"input": {"engine_dir": "", "registry_root": "", "conductor_version": "",
+                                   "engine_repo": "o/e", "workflows_repo": "o/w"}},
+            "prepare": {"output": {"fingerprint": "fp", "bundle": "b", "public_workflow": True, "case_id": "c"}},
+        }
+        flagged = {"output": {"case_id": "c", "attempt": 1, "flagged": True, "kind_text": "a customer"}}
+        clean_check = {"output": {"case_id": "c", "attempt": 1, "clean": True}}
+        fresh = prompt.render(**context, leak_check=clean_check, semantic_verdict=flagged)
+        self.assertIn("likely reveals a customer", fresh)
+        # Draft 2 then fails the pattern scan: only that rejection is relevant now.
+        leaky_check = {"output": {"case_id": "c", "attempt": 2, "clean": False, "problems": [], "leaks": ["email address"]}}
+        stale = prompt.render(**context, leak_check=leaky_check, semantic_verdict=flagged)
+        self.assertNotIn("a customer", stale)
+        self.assertIn("email address", stale)
+        # Draft 2 passed and the reviewer asked for a revision.
+        revised = prompt.render(**context, leak_check={"output": {**clean_check["output"], "attempt": 2}},
+                                semantic_verdict=flagged, revise_case={"output": {"case_id": "c", "feedback": "shorter"}})
+        self.assertNotIn("rejected", revised)
+        self.assertIn("shorter", revised)
+
+    def test_the_gate_shows_the_semantic_check(self):
+        gate = self.jinja.from_string(self.agents["issue_gate"]["prompt"])
+        context = {
+            "prepare": {"output": {"kind": "step_failed", "workflow_label": "w", "occurrences": 1, "bundle": "b"}},
+            "analyst": {"output": {"verdict": "engine", "confidence": "high", "reason": "r", "title": "t", "body": "b"}},
+            "leak_check": {"output": {"action": "create", "target_repo": "o/e", "attempt": 2}},
+        }
+        ran = gate.render(**context, semantic_verdict={"output": {"attempt": 2, "label": "clear (2%)"}})
+        self.assertIn("Semantic leak check: clear (2%)", ran)
+        self.assertIn("Semantic leak check: off", gate.render(**context))
+        self.assertIn("Semantic leak check: off",
+                      gate.render(**context, semantic_verdict={"output": {"attempt": 1, "label": "clear (2%)"}}))
 
 
 if __name__ == "__main__":
