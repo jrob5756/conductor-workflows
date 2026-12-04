@@ -38,8 +38,9 @@
 #   conflict_check (script)   again: the base may have moved during the review
 #     ↓
 #   ci_wait (script) ←─────┐  pr-review's CI logic: reuse, approve or re-run
-#     ↓  ↘ ci_failed_gate ─┤  once, then wait on the pinned head; failed →
-#     ↓      ↘ ci_fixer ───┘  fix / re-run / merge anyway / stop (human gate);
+#     ↓  ↘ ci_fixer ───────┤  once, then wait on the pinned head; failed →
+#     ↓  ↘ ci_failed_gate ─┘  fixed automatically (≤ max_ci_fix_rounds), then
+#     ↓                       fix / re-run / merge anyway / stop (human gate);
 #     ↓                       a pushed fix goes back through conflict_check
 #   merge_gate                merge / don't merge (human gate)
 #     ↓
@@ -51,17 +52,20 @@
 #                             Not merged and not conflicting → merge_failed
 #
 # Loops
-#   Three. If CI does not pass, `ci_failed_gate` asks whether to fix it or
-#   re-run it. Fixing sends the failures to `ci_fixer`, which pushes a fix
-#   that goes back through `conflict_check` to a fresh CI wait on the new
-#   head; if it pushes nothing (a flaky, infrastructure or base-branch
-#   failure), the gate asks again with its diagnosis. The
+#   Three. Failed CI and merge conflicts are fixed by themselves, each within
+#   its own budget; the coder loop asks first. When CI finishes and fails,
+#   `ci_fixer` reads the failed jobs' logs and pushes a fix, which goes back
+#   through `conflict_check` to a fresh CI wait on the new head. A failure it
+#   judges flaky or infrastructure goes straight back to `ci_wait`, which
+#   re-runs the failed runs. After `max_ci_fix_rounds` rounds, or when the
+#   fixer finds nothing a fix or re-run could change, or CI could not be
+#   verified at all, `ci_failed_gate` shows the diagnosis and asks whether to
+#   fix again, re-run, merge anyway or stop. The
 #   coder runs once, and if it does not finish, `implementation_stalled` asks
-#   whether to run it again. Merge conflicts are the one loop that runs by
-#   itself: `conflict_check` runs before the review, again before CI is waited
-#   on, and whenever the merge is refused for conflicts, and each time it sends
-#   the branch to `conflict_resolver`, up to `max_conflict_rounds` rounds in
-#   total. Only when that
+#   whether to run it again. `conflict_check` runs before the review, again
+#   before CI is waited on, and whenever the merge is refused for conflicts,
+#   and each time it sends the branch to `conflict_resolver`, up to
+#   `max_conflict_rounds` rounds in total. Only when that
 #   budget is spent does `merge_conflicts` ask you. Everything else is a
 #   straight line — `review_fixer` re-runs the
 #   repository's checks after applying the findings, so an outer review loop
@@ -84,17 +88,19 @@
 #   coder up to `max_autopilot_rounds` times before shipping what exists.
 #
 #   Because no human is left to break a cycle, the coder loop is bounded by
-#   `max_autopilot_rounds` and the conflict loop by `max_conflict_rounds`, and
-#   exhausting the conflict budget fails the run rather than merging something
+#   `max_autopilot_rounds`, the conflict loop by `max_conflict_rounds` and
+#   the CI fix loop by `max_ci_fix_rounds`, and exhausting the conflict or CI
+#   budget fails the run rather than merging something
 #   unverified. Autopilot merges
 #   without asking, so a plan you would have corrected at the gate reaches the
 #   default branch — leave it off unless the issue is genuinely routine.
 #
 #   Three things still stop an autopilot run, because none is a human
 #   approval: a code review that reports unresolved blocking findings or
-#   `do_not_merge`, CI that does not pass on the pull request's head, and
-#   merge conflicts it could not resolve. All leave the pull request open and
-#   fail the run rather than landing the change.
+#   `do_not_merge`, CI that still does not pass on the pull request's head
+#   once the fixer has given up, and merge conflicts it could not resolve.
+#   All leave the pull request open and fail the run rather than landing the
+#   change.
 #
 # Working directories
 #   Steps with no `working_dir` run in the directory you invoked
@@ -159,7 +165,7 @@
 
 workflow:
   name: ship
-  description: Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a one-question-at-a-time human gate, implements unattended, opens a draft PR, resolves merge conflicts with the base automatically before the review and again before CI, reviews it and applies the findings in a separate step, then publishes and merges behind a human gate with full branch and worktree cleanup. Conflicts that survive the automatic rounds pause for a human, and `autopilot` bypasses every gate for a run you do not sit with
+  description: Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a one-question-at-a-time human gate, implements unattended, opens a draft PR, resolves merge conflicts with the base automatically before the review and again before CI, reviews it and applies the findings in a separate step, then publishes, fixes failed CI automatically, and merges behind a human gate with full branch and worktree cleanup. Conflicts and CI failures that survive their automatic rounds pause for a human, and `autopilot` bypasses every gate for a run you do not sit with
   version: "1.1.0"
   entry_point: bootstrap
 
@@ -187,7 +193,7 @@ workflow:
       type: boolean
       required: false
       default: false
-      description: "Run with no human gates at all: skip the planner's questions and plan approval, retry a stalled implementation instead of asking, fail instead of asking when merge conflicts survive every automatic resolution round, and merge without a final confirmation. The pull request lands on the default branch with nobody having read it, so use it only for work you would have approved unseen."
+      description: "Run with no human gates at all: skip the planner's questions and plan approval, retry a stalled implementation instead of asking, fail instead of asking when merge conflicts or CI failures survive every automatic round, and merge without a final confirmation. The pull request lands on the default branch with nobody having read it, so use it only for work you would have approved unseen."
 
     max_autopilot_rounds:
       type: number
@@ -200,6 +206,12 @@ workflow:
       required: false
       default: 2
       description: "How many times, in total, merge conflicts with the base branch are resolved automatically before the run asks you (or, under autopilot, fails). Conflicts are checked before the review, again before CI is waited on, and again if the merge is refused."
+
+    max_ci_fix_rounds:
+      type: number
+      required: false
+      default: 2
+      description: "How many times, in total, failed CI is diagnosed and fixed automatically before the run asks you (or, under autopilot, fails). Each round reads the failed jobs' logs and either pushes a fix or, for a flaky or infrastructure failure, re-runs CI. Set 0 to always ask."
 
     ignored_checks:
       type: array
@@ -1297,10 +1309,15 @@ agents:
     routes:
       - to: merge
         when: "{{ workflow.input.autopilot and output.passed }}"
-      - to: ci_failed
-        when: "{{ workflow.input.autopilot }}"
       - to: merge_gate
         when: "{{ output.passed }}"
+      # CI finished and failed: fix it automatically in every mode, bounded by
+      # max_ci_fix_rounds. CI that could not be verified at all (ok false: auth,
+      # API or startup errors) is not something a code change fixes.
+      - to: ci_fixer
+        when: "{{ output.ok and (ci_fixer.output.round if ci_fixer is defined else 0) < workflow.input.max_ci_fix_rounds }}"
+      - to: ci_failed
+        when: "{{ workflow.input.autopilot }}"
       - to: ci_failed_gate
 
   - name: ci_failed
@@ -1308,16 +1325,19 @@ agents:
     status: failed
     input:
       - ci_wait.output
+      - ci_fixer.output?
       - ship_draft.output.pr_url
     reason: >-
       Autopilot stopped before merging: CI did not pass on
       {{ ci_wait.output.head_sha or 'the pull request head' }}. {{ ci_wait.output.summary }}
+      {% if ci_fixer is defined and ci_fixer.output %}After {{ ci_fixer.output.round }}
+      automatic fix round(s), the last diagnosis was: {{ ci_fixer.output.diagnosis }}{% endif %}
       The pull request is left open with its worktree and branch intact —
       {{ ship_draft.output.pr_url }}
 
   - name: ci_failed_gate
     type: human_gate
-    description: Reached when CI failed, timed out or could not be verified, so the human decides whether to fix it, re-run it, merge anyway or stop
+    description: Reached when CI could not be verified, or still fails after the automatic fix rounds, so the human decides whether to fix it again, re-run it, merge anyway or stop
     prompt: |
       ## CI did not pass — issue #{{ issue_resolver.output.issue_number }}
 
@@ -1342,7 +1362,8 @@ agents:
       {% if ci_fixer is defined %}
       ---
 
-      The last fix attempt (round {{ ci_fixer.output.round }}) {% if ci_fixer.output.pushed %}pushed a change{% else %}**pushed nothing**{% endif %}.
+      The CI fixer has run {{ ci_fixer.output.round }} time(s) (automatic
+      budget: {{ workflow.input.max_ci_fix_rounds }}). The last attempt {% if ci_fixer.output.pushed %}pushed a change{% else %}**pushed nothing**{% endif %}.
 
       **Diagnosis:** {{ ci_fixer.output.diagnosis }}
 
@@ -1363,7 +1384,8 @@ agents:
       smallest change that fixes it, re-runs the repository's checks and
       pushes, then waits for CI on the new commit. It never skips or disables
       a check to get a pass, and it pushes nothing for a failure it judges to
-      be flaky or unrelated to the branch. Re-running retries the failed runs
+      be flaky or unrelated to the branch. Fixing from here is not limited by
+      `max_ci_fix_rounds`, which bounds only the automatic rounds. Re-running retries the failed runs
       once more and waits again (up to 30 minutes). Merging anyway
       squash-merges exactly the commit above, even though its checks did not
       pass. Stopping leaves the pull request open with its worktree and branch
@@ -1418,7 +1440,8 @@ agents:
       causes: this branch broke something, the check is flaky or the runner had
       an infrastructure problem, or the base branch fails the same way without
       this branch. Only the first is yours to fix. For the other two, change
-      nothing and say what you found, so the human can re-run CI or merge.
+      nothing and say what you found; a flaky or infrastructure failure gets
+      CI re-run, and anything else goes to a human.
 
       Every line you change must trace to a failure you diagnosed. Do not
       refactor, harden or tidy anything else while you are in there.
@@ -1508,7 +1531,13 @@ agents:
       only when a commit actually reached the remote branch. A failure that is
       flaky, infrastructure, or shared with the base branch is not a failure of
       yours to fix: leave `fixed` false, push nothing for it, and explain it in
-      `diagnosis` and `unresolved` so the human can choose to re-run or merge.
+      `diagnosis` and `unresolved`.
+
+      Set `retry_ci: true` only when you pushed nothing and every failure is
+      flaky or an infrastructure problem, so re-running CI on the same commit
+      could pass. Leave it false for a failure shared with the base branch, one
+      you could not diagnose, or one you could not fix: re-running cannot
+      change those, and a human decides.
 
       Set `round` to {% if ci_fixer is defined and ci_fixer.output %}{{ ci_fixer.output.round + 1 }}{% else %}1{% endif %}.
     output:
@@ -1518,6 +1547,9 @@ agents:
       pushed:
         type: boolean
         description: True when a fix commit was pushed to the pull request branch
+      retry_ci:
+        type: boolean
+        description: True only when nothing was pushed and every failure is flaky or infrastructure, so re-running CI on the same commit could pass
       round:
         type: number
         description: Which fix attempt this was, starting at 1
@@ -1539,10 +1571,17 @@ agents:
     routes:
       # A pushed fix moves the head, so conflicts are checked again (the base
       # may have moved too) and CI is waited on for the new commit before any
-      # merge. With nothing pushed, waiting again would re-judge the same head,
-      # so the gate shows the diagnosis and the human decides.
+      # merge. A flaky or infrastructure failure goes back to ci_wait, which
+      # re-runs failed runs on entry. Either way ci_wait sends a further failure
+      # back here only while max_ci_fix_rounds lasts, so the loop is bounded.
+      # Anything else would fail the same way again: a human decides, or
+      # autopilot stops.
       - to: conflict_check
         when: "{{ output.pushed }}"
+      - to: ci_wait
+        when: "{{ output.retry_ci }}"
+      - to: ci_failed
+        when: "{{ workflow.input.autopilot }}"
       - to: ci_failed_gate
 
   - name: merge_gate

@@ -9,11 +9,15 @@ WORKFLOW = yaml.safe_load((Path(__file__).resolve().parents[1] / "workflow.yaml"
 AGENTS = {agent["name"]: agent for agent in WORKFLOW["agents"]}
 
 
-def first_route(step, output, autopilot=False, resolver_round=None, reviewed=True):
+def first_route(step, output, autopilot=False, resolver_round=None, reviewed=True,
+                fix_round=None, max_ci_fix_rounds=2):
     context = {"output": output, "workflow": {"input": {
-        "autopilot": autopilot, "max_autopilot_rounds": 2, "max_conflict_rounds": 2}}}
+        "autopilot": autopilot, "max_autopilot_rounds": 2, "max_conflict_rounds": 2,
+        "max_ci_fix_rounds": max_ci_fix_rounds}}}
     if resolver_round is not None:
         context["conflict_resolver"] = {"output": {"round": resolver_round}}
+    if fix_round is not None:
+        context["ci_fixer"] = {"output": {"round": fix_round}}
     if reviewed:
         context["review"] = {"output": {"merge_readiness": "ready"}}
     for route in AGENTS[step]["routes"]:
@@ -90,20 +94,46 @@ class CiWaitRoutingTests(unittest.TestCase):
         self.assertNotIn("merge", [r["to"] for r in AGENTS["publish"]["routes"]])
 
     def test_ci_result_gates_the_merge(self):
-        self.assertEqual(first_route("ci_wait", {"passed": True}), "merge_gate")
-        self.assertEqual(first_route("ci_wait", {"passed": False}), "ci_failed_gate")
-        self.assertEqual(first_route("ci_wait", {"passed": True}, autopilot=True), "merge")
-        self.assertEqual(first_route("ci_wait", {"passed": False}, autopilot=True), "ci_failed")
+        self.assertEqual(first_route("ci_wait", {"ok": True, "passed": True}), "merge_gate")
+        self.assertEqual(first_route("ci_wait", {"ok": True, "passed": True}, autopilot=True), "merge")
         self.assertEqual(AGENTS["ci_failed"]["status"], "failed")
         options = {o["value"]: o["route"] for o in AGENTS["ci_failed_gate"]["options"]}
         self.assertEqual(options, {"fix": "ci_fixer", "retry": "ci_wait", "merge": "merge", "stop": "stopped"})
 
+    def test_failed_ci_is_fixed_automatically_until_the_budget_is_spent(self):
+        failed = {"ok": True, "passed": False}
+        for autopilot in (False, True):
+            with self.subTest(autopilot=autopilot):
+                self.assertEqual(first_route("ci_wait", failed, autopilot), "ci_fixer")
+                self.assertEqual(first_route("ci_wait", failed, autopilot, fix_round=1), "ci_fixer")
+        self.assertEqual(first_route("ci_wait", failed, fix_round=2), "ci_failed_gate")
+        self.assertEqual(first_route("ci_wait", failed, True, fix_round=2), "ci_failed")
+
+    def test_a_zero_budget_always_asks(self):
+        failed = {"ok": True, "passed": False}
+        self.assertEqual(first_route("ci_wait", failed, max_ci_fix_rounds=0), "ci_failed_gate")
+        self.assertEqual(first_route("ci_wait", failed, True, max_ci_fix_rounds=0), "ci_failed")
+
+    def test_ci_that_could_not_be_verified_is_not_sent_to_the_fixer(self):
+        unverified = {"ok": False, "passed": False, "error": "HTTP 401"}
+        self.assertEqual(first_route("ci_wait", unverified), "ci_failed_gate")
+        self.assertEqual(first_route("ci_wait", unverified, autopilot=True), "ci_failed")
+
     def test_a_pushed_ci_fix_is_checked_for_conflicts_then_waited_on_again(self):
-        self.assertEqual(first_route("ci_fixer", {"pushed": True}), "conflict_check")
+        for autopilot in (False, True):
+            self.assertEqual(first_route("ci_fixer", {"pushed": True, "retry_ci": False}, autopilot),
+                             "conflict_check")
         self.assertEqual(first_route("conflict_check", {"conflicting": False}), "ci_wait")
 
-    def test_a_ci_fix_that_pushed_nothing_returns_to_the_gate(self):
-        self.assertEqual(first_route("ci_fixer", {"pushed": False}), "ci_failed_gate")
+    def test_a_flaky_failure_is_re_run(self):
+        for autopilot in (False, True):
+            self.assertEqual(first_route("ci_fixer", {"pushed": False, "retry_ci": True}, autopilot),
+                             "ci_wait")
+
+    def test_a_ci_fix_that_could_not_help_stops_for_a_human_or_fails_autopilot(self):
+        stuck = {"pushed": False, "retry_ci": False}
+        self.assertEqual(first_route("ci_fixer", stuck), "ci_failed_gate")
+        self.assertEqual(first_route("ci_fixer", stuck, autopilot=True), "ci_failed")
 
     def test_merge_is_pinned_to_the_ci_verified_head(self):
         self.assertEqual(AGENTS["merge"]["args"][-1], "{{ ci_wait.output.head_sha }}")
