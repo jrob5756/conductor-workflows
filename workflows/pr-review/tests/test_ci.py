@@ -826,6 +826,18 @@ class EmptyActionsTests(unittest.TestCase):
         self.assertIn("applicability is unknown", result["summary"])
         self.assertEqual(self.now, ci.DISCOVERY_GRACE)
 
+    def test_conflicting_pr_names_the_conflict_without_discovery_grace(self):
+        self.read_pr.return_value = {**PR, "mergeable": False, "mergeable_state": "dirty"}
+        self.enabled_workflows.return_value = [{"state": "active"}]
+        result = self.wait()
+        self.assertEqual(
+            [item["title"] for item in result["findings"]],
+            ["PR CI cannot run while the branch conflicts"],
+        )
+        self.assertNotIn("applicability", result["summary"])
+        self.enabled_workflows.assert_not_called()
+        self.sleep.assert_not_called()
+
     def test_external_passing_checks_without_actions_are_verified(self):
         self.inspect_checks.return_value = {
             **CHECKS, "checks": [{"name": "external", "state": "SUCCESS"}],

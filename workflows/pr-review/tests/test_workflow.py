@@ -35,6 +35,56 @@ class WorkflowRoutingTests(unittest.TestCase):
                 return route["to"]
         self.fail(f"No matching route for {name}")
 
+    def test_conflicts_pause_before_review_and_resolution_restarts_on_new_head(self):
+        self.assertEqual(self.route("pr_worktree", {"ok": True}), "conflict_check")
+        self.assertEqual(self.route("conflict_check", {"ok": True, "conflicting": True}), "conflict_gate")
+        self.assertEqual(self.route("conflict_check", {"ok": True, "conflicting": False}), "prior_review")
+        self.assertEqual(self.route("conflict_check", {"ok": False, "error": "x"}), "prior_review")
+        options = {o["value"]: o["route"] for o in self.agents["conflict_gate"]["options"]}
+        self.assertEqual(options, {
+            "ask_author": "request_rebase", "resolve": "resolution_preflight",
+            "continue": "prior_review", "stop": "cleanup",
+        })
+        check = {"output": {"can_push": False, "head_repo": "fork/repo"}}
+        values = self.agents["resolution_preflight"]["values"]
+        blocked = self.jinja.from_string(values["blocked"]).render(conflict_check=check)
+        self.assertEqual(blocked, "True")
+        self.assertIn("maintainers", self.jinja.from_string(values["reason"]).render(conflict_check=check))
+        self.assertEqual(self.route("resolution_preflight", {"blocked": True}), "conflict_gate")
+        self.assertEqual(self.route("resolution_preflight", {"blocked": False}), "conflict_resolver")
+        self.assertEqual(self.agents["conflict_resolver"]["plugins"], [])
+        self.assertEqual(self.route("conflict_resolver", {"resolved": True}), "push_resolution")
+        self.assertEqual(self.route("push_resolution", {"pushed": True}), "pr_worktree")
+        self.assertEqual(self.route("push_resolution", {"pushed": False}), "conflict_gate")
+        self.assertEqual(self.route("request_rebase", {"ok": True}), "cleanup")
+        self.assertEqual(
+            self.route("cleanup_report", {}, request_rebase={"output": {"ok": True}}), "rebase_requested",
+        )
+        self.assertEqual(
+            self.route("cleanup_report", {}, request_rebase={"output": {"ok": False}}),
+            "rebase_request_failed",
+        )
+
+    def test_conflict_gate_prompt_renders_failed_attempts_and_fork_limits(self):
+        check = {"output": {
+            "base_ref": "main", "summary": "Conflicts with `main` in: `a.py`", "rebase_request": "Please rebase.",
+            "head_repo": "fork/repo", "head_ref": "topic", "can_push": False, "cross_repo": True,
+        }}
+        common = {"pr_resolver": {"output": {"pr_url": "url"}},
+                  "pr_worktree": {"output": {"head_sha": "a" * 40}}, "conflict_check": check}
+        template = self.jinja.from_string(self.agents["conflict_gate"]["prompt"])
+        first = template.render(**common)
+        self.assertIn("Please rebase.", first)
+        self.assertIn("not allowed edits from maintainers", first)
+        retry = template.render(
+            **common,
+            conflict_resolver={"output": {"summary": "Tried.", "unresolved": ["b.py"]}},
+            push_resolution={"output": {"pushed": False, "error": "Conflict markers remain", "notes": ""}},
+        )
+        self.assertIn("pushed nothing", retry)
+        self.assertIn("Conflict markers remain", retry)
+        self.assertIn("- b.py", retry)
+
     def test_preflight_gates_unchanged_and_unknown(self):
         for status in ("unchanged", "unknown"):
             self.assertEqual(
@@ -65,6 +115,7 @@ class WorkflowRoutingTests(unittest.TestCase):
         scripts = {
             "pr_resolver.py", "pr_worktree.py", "prior_review.py", "ci.py",
             "post_review.py", "merge_readiness.py", "merge_pr.py",
+            "conflict_check.py", "request_rebase.py", "push_resolution.py",
         }
         checked = []
         for name, agent in self.agents.items():
@@ -83,6 +134,7 @@ class WorkflowRoutingTests(unittest.TestCase):
             "pr_resolver", "pr_worktree", "prior_review", "ci_start", "ci_wait",
             "post_review", "post_followup_review", "post_approval", "post_note",
             "merge_readiness", "merge_pr",
+            "conflict_check", "request_rebase", "push_resolution",
         })
         self.assertNotIn("GH_TOKEN", WORKFLOW.read_text())
 

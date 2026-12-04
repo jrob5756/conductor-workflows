@@ -63,21 +63,26 @@ def resolve_remote(repo_root: str, name_with_owner: str) -> str:
     return matches[0] if matches else "origin"
 
 
+def pinned_remote(remote: str, name_with_owner: str) -> tuple[str, list[str]]:
+    """Return the remote and git options that use the pinned GitHub credential, if any."""
+    host = os.environ.get("PR_REVIEW_GH_HOST")
+    if not host:
+        return remote, []
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", host) or not re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name_with_owner,
+    ):
+        raise LifecycleError("Invalid pinned GitHub host or repository.")
+    remote = f"https://{host}/{name_with_owner}.git"
+    # CLI-local overrides keep SSH keys and ambient helpers from choosing another identity.
+    return remote, [
+        "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+        "-c", f"http.{remote}.extraHeader=",
+    ]
+
+
 def fetch(repo_root: str, remote: str, name_with_owner: str, refspec: str) -> None:
     """Fetch using the pinned GitHub credential, or the existing remote for standalone use."""
-    host = os.environ.get("PR_REVIEW_GH_HOST")
-    options = []
-    if host:
-        if not re.fullmatch(r"[A-Za-z0-9.-]+", host) or not re.fullmatch(
-            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name_with_owner,
-        ):
-            raise LifecycleError("Invalid pinned GitHub host or repository.")
-        remote = f"https://{host}/{name_with_owner}.git"
-        # CLI-local overrides keep SSH keys and ambient helpers from choosing another identity.
-        options = [
-            "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-            "-c", f"http.{remote}.extraHeader=",
-        ]
+    remote, options = pinned_remote(remote, name_with_owner)
     git(repo_root, *options, "fetch", "--no-write-fetch-head", "--", remote, refspec)
 
 

@@ -12,6 +12,13 @@
 #     ↓
 #   pr_worktree (script)     fetch pull/N/head, cut a throwaway worktree
 #     ↓
+#   conflict_check (script)  does the head conflict with the base? GitHub runs
+#   conflict_gate ──────────→ no PR CI on a conflicting branch, so only then:
+#     ↓                        ask the author (post a comment and stop) /
+#     ↓                        resolve here (conflict_resolver merges the base
+#     ↓                        in, push_resolution verifies and pushes without
+#     ↓                        force, then the review restarts at pr_worktree on
+#     ↓                        the new head) / review anyway / stop
 #   prior_review (script) ──→ compare against your previous review before either path
 #   unchanged_gate          continue or exit when unchanged; unknown history also asks
 #   select_review           choose the follow-up path when earlier feedback exists
@@ -239,8 +246,8 @@
 
 workflow:
   name: pr-review
-  description: Reviews open pull requests for repository fit and implementation quality in isolated worktrees. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded.
-  version: "1.4.0"
+  description: Reviews open pull requests for repository fit and implementation quality in isolated worktrees. A PR that conflicts with its base pauses before review to ask the author to resolve it, resolve it here with a verified merge commit, or review anyway. Reuses passing CI, approves or retries runs only when needed, and reconciles current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validates approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded.
+  version: "1.5.0"
   entry_point: bootstrap
 
   runtime:
@@ -476,7 +483,7 @@ agents:
     routes:
       - to: worktree_failed
         when: "{{ not output.ok }}"
-      - to: prior_review
+      - to: conflict_check
 
   - name: worktree_failed
     type: terminate
@@ -484,6 +491,274 @@ agents:
     input:
       - pr_worktree.output.error
     reason: "{{ pr_worktree.output.error }}"
+
+  # ---------------------------------------------------------------------------
+  # Merge conflicts — GitHub runs no PR CI on a branch that cannot merge
+  # ---------------------------------------------------------------------------
+
+  - name: conflict_check
+    description: Checks whether the reviewed head conflicts with its base before review or CI starts, because GitHub runs no pull_request CI on a conflicting PR
+    type: script
+    command: python3
+    timeout: 180
+    input:
+      - bootstrap.output.name_with_owner
+      - bootstrap.output.host
+      - bootstrap.output.gh_user
+      - bootstrap.output.auth_source
+      - pr_resolver.output.pr_number
+      - pr_worktree.output.head_sha
+      - pr_worktree.output.base_sha
+      - pr_worktree.output.worktree_path
+    args:
+      - "{{ workflow.dir }}/scripts/github_auth.py"
+      - "{{ bootstrap.output.host }}"
+      - "{{ bootstrap.output.gh_user }}"
+      - "{{ bootstrap.output.auth_source }}"
+      - "{{ workflow.dir }}/scripts/conflict_check.py"
+      - "{{ bootstrap.output.name_with_owner }}"
+      - "{{ pr_resolver.output.pr_number }}"
+      - "{{ pr_worktree.output.head_sha }}"
+      - "{{ pr_worktree.output.base_sha }}"
+      - "{{ pr_worktree.output.worktree_path }}"
+    routes:
+      - to: conflict_gate
+        when: "{{ output.conflicting is defined and output.conflicting }}"
+      # A failed lookup never stops the review: ci_wait and merge readiness check again.
+      - to: prior_review
+
+  - name: conflict_gate
+    type: human_gate
+    description: Lets the reviewer ask the author to resolve conflicts, resolve them here, or review anyway
+    input:
+      - pr_resolver.output.pr_url
+      - pr_worktree.output.head_sha
+      - conflict_check.output
+      - resolution_preflight.output?
+      - conflict_resolver.output?
+      - push_resolution.output?
+    prompt: |
+      ## This pull request conflicts with `{{ conflict_check.output.base_ref or 'its base' }}`
+
+      {{ pr_resolver.output.pr_url }} at `{{ pr_worktree.output.head_sha[:12] }}`
+
+      {{ conflict_check.output.summary }}
+
+      GitHub does not run pull_request CI on a branch that cannot merge, so CI
+      cannot verify this head and merging is blocked until the conflicts are resolved.
+      {% if push_resolution is defined and not push_resolution.output.pushed %}
+
+      **The last resolution attempt pushed nothing.** {{ push_resolution.output.error }}
+      {% if conflict_resolver is defined and conflict_resolver.output.summary %}
+
+      {{ conflict_resolver.output.summary }}
+      {% endif %}
+      {% if conflict_resolver is defined and (conflict_resolver.output.unresolved | length) > 0 %}
+      Unresolved:
+      {% for item in conflict_resolver.output.unresolved %}
+      - {{ item }}
+      {% endfor %}
+      {% endif %}
+      {% if push_resolution.output.notes %}
+      {{ push_resolution.output.notes }}
+      {% endif %}
+      {% elif resolution_preflight is defined and resolution_preflight.output.blocked %}
+
+      **Resolving here is not possible:** {{ resolution_preflight.output.reason }}
+      {% endif %}
+
+      **Ask the author** posts this comment and ends the run:
+
+      > {{ conflict_check.output.rebase_request }}
+
+      **Resolve it here** merges `{{ conflict_check.output.base_ref }}` into the PR
+      branch, resolves the conflicts keeping both sides' intent, verifies the result,
+      and pushes the merge commit to
+      `{{ conflict_check.output.head_repo or 'the head repository' }}:{{ conflict_check.output.head_ref or 'unknown' }}`
+      without rebasing or force-pushing. The review then restarts on the new head.
+      {% if not conflict_check.output.can_push %}
+      **Not available:** {% if not conflict_check.output.head_repo %}the PR's source repository no longer exists.{% else %}the author has not allowed edits from maintainers.{% endif %}
+      {% elif conflict_check.output.cross_repo %}
+      The PR comes from a fork with maintainer edits allowed, so the push goes to the author's branch.
+      {% endif %}
+
+      **Review anyway** continues on this head; CI will report the conflict as a
+      blocking finding.
+    options:
+      - label: Ask the author to resolve the conflicts
+        value: ask_author
+        route: request_rebase
+      - label: Resolve the conflicts here and push a merge commit
+        value: resolve
+        route: resolution_preflight
+      - label: Review anyway without resolving
+        value: continue
+        route: prior_review
+      - label: Stop without posting
+        value: stop
+        route: cleanup
+
+  - name: request_rebase
+    description: Posts the previewed conflict comment on the PR conversation, only if the PR is open and its head has not moved
+    type: script
+    command: python3
+    timeout: 180
+    input:
+      - bootstrap.output.name_with_owner
+      - bootstrap.output.host
+      - bootstrap.output.gh_user
+      - bootstrap.output.auth_source
+      - pr_resolver.output.pr_number
+      - pr_worktree.output.head_sha
+      - conflict_check.output.rebase_request
+    args:
+      - "{{ workflow.dir }}/scripts/github_auth.py"
+      - "{{ bootstrap.output.host }}"
+      - "{{ bootstrap.output.gh_user }}"
+      - "{{ bootstrap.output.auth_source }}"
+      - "{{ workflow.dir }}/scripts/request_rebase.py"
+      - "{{ bootstrap.output.name_with_owner }}"
+      - "{{ pr_resolver.output.pr_number }}"
+      - "{{ pr_worktree.output.head_sha }}"
+    stdin: '{"body": {{ conflict_check.output.rebase_request | tojson }}}'
+    routes:
+      - to: cleanup
+
+  - name: resolution_preflight
+    type: set
+    description: Refuses to start the resolver when nothing could be pushed, so the gate explains instead of spending an agent run
+    input:
+      - conflict_check.output.can_push
+      - conflict_check.output.head_repo
+    values:
+      blocked: "{{ not conflict_check.output.can_push }}"
+      reason: "{% if not conflict_check.output.head_repo %}The PR's source repository no longer exists.{% else %}The author has not allowed edits from maintainers, so the PR branch cannot be pushed to.{% endif %}"
+    routes:
+      - to: conflict_gate
+        when: "{{ output.blocked }}"
+      - to: conflict_resolver
+
+  - name: conflict_resolver
+    description: Merges the pinned base into the reviewed head on a detached checkout and resolves the conflicts, committing but never pushing
+    model: gpt-6.1-sol
+    context_tier: long_context
+    reasoning:
+      effort: high
+    plugins: []
+    working_dir: "{{ pr_worktree.output.worktree_path }}"
+    input:
+      - pr_resolver.output.pr_number
+      - pr_resolver.output.pr_title
+      - pr_worktree.output.worktree_path
+      - pr_worktree.output.head_sha
+      - pr_worktree.output.base_sha
+      - conflict_check.output.base_ref
+      - conflict_check.output.summary
+    system_prompt: |
+      You resolve merge conflicts between someone else's pull request and the
+      branch it targets, so the review can go on. You work only inside the
+      checkout you are given.
+
+      A conflict is two intents meeting, and resolving it means keeping both.
+      Deleting the other side's work to make the file parse is the failure mode
+      here: it compiles, it merges, and it silently reverts somebody's change.
+      When you cannot tell what one side intended, say so and leave it
+      unresolved rather than guessing.
+
+      Merge the base into the head. Never rebase, and never push: a separate
+      step verifies your commit and publishes it to the author's branch.
+
+      Resolving conflicts is not a licence to change behaviour. Do not fix
+      anything you notice in the pull request, do not refactor what you touch,
+      and do not "improve" either side. The review that follows judges the
+      author's code, so it must still be the author's code.
+    prompt: |
+      PR #{{ pr_resolver.output.pr_number }} ({{ pr_resolver.output.pr_title }})
+      conflicts with `{{ conflict_check.output.base_ref }}`.
+
+      {{ conflict_check.output.summary }}
+
+      You are in `{{ pr_worktree.output.worktree_path }}`, at the reviewed head
+      `{{ pr_worktree.output.head_sha }}`. The base is pinned locally at
+      `{{ pr_worktree.output.base_sha }}`; do not fetch a newer one.
+
+      1. Detach first, so the review's own branch never moves:
+
+         ```
+         git switch --detach {{ pr_worktree.output.head_sha }}
+         git merge --no-ff --no-edit {{ pr_worktree.output.base_sha }}
+         ```
+
+      2. Resolve every conflict. Read both sides of each and work out what each
+         was trying to do; keep both. If the base renamed, moved or changed the
+         signature of something the PR uses, follow the base.
+
+      3. Verify with the repository's own checks (the package manifest, CI
+         workflows or contributor guide name them). A failure the base
+         reproduces identically is not yours; report it in `verification`.
+
+      4. Commit the merge (`git commit --no-edit`) and leave it as HEAD. Do not
+         push, and do not create or move any branch.
+
+      Set `resolved: true` only when every conflict is resolved, the checks
+      pass and the merge is committed. Otherwise set it false, list the
+      specifics in `unresolved`, and stop; the checkout is reset for you.
+    output:
+      resolved:
+        type: boolean
+        description: True only when every conflict is resolved, the checks pass, and the merge commit is HEAD
+      summary:
+        type: string
+        description: What conflicted and how each conflict was resolved
+      unresolved:
+        type: array
+        description: Conflicts or failing checks left unresolved, one per entry; empty when resolved
+      verification:
+        type: string
+        description: Commands run and their results, including failures the base reproduces
+    routes:
+      - to: push_resolution
+
+  - name: push_resolution
+    description: Verifies the resolver's merge commit independently, pushes it without force, restores the review checkout, and removes it after a push so the review restarts on the new head
+    type: script
+    command: python3
+    timeout: 300
+    input:
+      - bootstrap.output.repo_root
+      - bootstrap.output.name_with_owner
+      - bootstrap.output.host
+      - bootstrap.output.gh_user
+      - bootstrap.output.auth_source
+      - pr_resolver.output.pr_number
+      - pr_worktree.output.worktree_path
+      - pr_worktree.output.branch
+      - pr_worktree.output.head_sha
+      - pr_worktree.output.base_sha
+      - conflict_check.output.head_repo
+      - conflict_check.output.head_ref
+      - conflict_resolver.output.resolved
+    args:
+      - "{{ workflow.dir }}/scripts/github_auth.py"
+      - "{{ bootstrap.output.host }}"
+      - "{{ bootstrap.output.gh_user }}"
+      - "{{ bootstrap.output.auth_source }}"
+      - "{{ workflow.dir }}/scripts/push_resolution.py"
+      - "{{ bootstrap.output.repo_root }}"
+      - "{{ pr_worktree.output.worktree_path }}"
+      - "{{ pr_worktree.output.branch }}"
+      - "{{ bootstrap.output.name_with_owner }}"
+      - "{{ pr_resolver.output.pr_number }}"
+      - "{{ pr_worktree.output.head_sha }}"
+      - "{{ pr_worktree.output.base_sha }}"
+      - "{{ conflict_check.output.head_repo }}"
+      - "{{ conflict_check.output.head_ref }}"
+      - "{{ 'true' if conflict_resolver.output.resolved else 'false' }}"
+    routes:
+      # A new head means a new checkout: everything after this point pins the head it reviewed.
+      - to: pr_worktree
+        when: "{{ output.pushed is defined and output.pushed }}"
+      - to: conflict_gate
 
   - name: prior_review
     description: Reads back everything you have already said on this pull request under any account you are signed in as, so a second visit checks your last review rather than writing another one
@@ -2465,9 +2740,14 @@ agents:
       - cleanup.output.worktree_removed
       - cleanup.output.branch_deleted
       - cleanup.output.notes
+      - push_resolution.output.notes?
     values:
-      summary: "Cleanup: worktree {{ 'removed' if cleanup.output.worktree_removed else 'not removed' }}; branch {{ 'deleted' if cleanup.output.branch_deleted else 'not deleted' }}.{% if not cleanup.output.ok %} Cleanup did not complete.{% endif %}{% if cleanup.output.notes %} {{ cleanup.output.notes }}{% endif %}"
+      summary: "Cleanup: worktree {{ 'removed' if cleanup.output.worktree_removed else 'not removed' }}; branch {{ 'deleted' if cleanup.output.branch_deleted else 'not deleted' }}.{% if not cleanup.output.ok %} Cleanup did not complete.{% endif %}{% if cleanup.output.notes %} {{ cleanup.output.notes }}{% endif %}{% if push_resolution is defined and push_resolution.output.notes %} Conflict resolution: {{ push_resolution.output.notes }}{% endif %}"
     routes:
+      - to: rebase_requested
+        when: "{{ request_rebase is defined and request_rebase.output.ok }}"
+      - to: rebase_request_failed
+        when: "{{ request_rebase is defined }}"
       - to: prior_scan_failed
         when: "{{ prior_review is defined and not prior_review.output.ok }}"
       - to: ci_failed
@@ -2487,6 +2767,26 @@ agents:
       - to: followup_posted
         when: "{{ (post_followup_review is defined and post_followup_review.output.ok) or (post_approval is defined and post_approval.output.ok) or (post_note is defined and post_note.output.ok) }}"
       - to: no_review
+
+  - name: rebase_requested
+    type: terminate
+    status: success
+    input:
+      - pr_resolver.output.pr_number
+      - pr_resolver.output.pr_url
+      - request_rebase.output.comment_url
+      - cleanup_report.output.summary
+    reason: "Asked the author of #{{ pr_resolver.output.pr_number }} to resolve the merge conflicts: {{ request_rebase.output.comment_url or pr_resolver.output.pr_url }}. No review was posted; run it again once the branch is updated. {{ cleanup_report.output.summary }}"
+
+  - name: rebase_request_failed
+    type: terminate
+    status: failed
+    input:
+      - pr_resolver.output.pr_number
+      - pr_resolver.output.pr_url
+      - request_rebase.output.error
+      - cleanup_report.output.summary
+    reason: "Could not ask the author of #{{ pr_resolver.output.pr_number }} to resolve the merge conflicts. {{ request_rebase.output.error }} {{ pr_resolver.output.pr_url }} {{ cleanup_report.output.summary }}"
 
   - name: prior_scan_failed
     type: terminate

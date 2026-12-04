@@ -7,7 +7,7 @@ Public workflow registry for [Conductor](https://github.com/microsoft/conductor)
 | Name | Description |
 |------|-------------|
 | `document-review` | Review-only scoring of a markdown document on technical accuracy and readability, with threshold short-circuit |
-| `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded |
+| `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. A PR that conflicts with its base pauses before review to ask the author to resolve it, resolve it here with a verified merge commit, or review anyway. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded |
 | `run-issue` | Analyze one problem `run-monitor` found, from redacted evidence only, and draft a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data and a human gate decides whether it is filed. `run-monitor` launches one per case in the background |
 | `run-monitor` | Watch local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. Each new problem is fingerprinted and redacted. A decision model closes clear environment problems and noise, and every other case goes to a detached `run-issue` run that drafts a privacy-safe issue and waits at its own gate, so the monitor keeps watching |
 | `sdd-design` | Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan) |
@@ -154,6 +154,16 @@ access and retry CI, or stop and clean up. Retrying does not switch identities,
 and it reuses already passing/running CI. Actual test failures still become
 blocking review findings. Permission changes after review begins can still make
 later operations fail; publication never blindly retries an uncertain write.
+
+GitHub runs no `pull_request` CI on a branch that conflicts with its base, so the
+workflow checks for conflicts right after checkout, before any review or CI. A
+conflicting PR pauses at a gate with four choices: **ask the author** (posts the
+previewed comment and ends the run), **resolve it here**, **review anyway** (CI
+reports the conflict as a blocking finding), or stop. Resolving merges the pinned
+base into the PR head, never rebasing. A separate step checks the merge commit
+contains both sides, has no conflict markers and merges cleanly, then pushes it
+without force. On a fork this needs "Allow edits by maintainers". The review then
+restarts on the new head. A failed attempt pushes nothing and returns to the gate.
 
 Three inputs control repository-specific policy without changing the workflow:
 

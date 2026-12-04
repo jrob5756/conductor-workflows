@@ -419,7 +419,16 @@ def wait(nwo: str, pr_number: str, head_sha: str, data, timeout=WAIT_TIMEOUT, po
                 if identity is None or identity not in represented:
                     failures.append(finding("PR check did not pass", issue))
             discovery_pending = False
-            if not tracked and enabled_workflows(nwo, deadline):
+            # GitHub cannot build the merge ref, so pull_request workflows never start.
+            conflicted = pr.get("mergeable") is False and pr.get("mergeable_state") == "dirty"
+            if not tracked and conflicted:
+                failures.append(finding(
+                    "PR CI cannot run while the branch conflicts",
+                    f"GitHub does not run pull_request workflows on a pull request that conflicts with "
+                    f"`{pr['base']['ref']}`, so no Actions run exists for the reviewed head. Resolve "
+                    "the conflicts, then rerun the review.",
+                ))
+            elif not tracked and enabled_workflows(nwo, deadline):
                 message = (
                     "No eligible Actions run is associated with this PR and reviewed head, but enabled "
                     "workflows exist. Their applicability is unknown; verify PR triggers, filters and "
