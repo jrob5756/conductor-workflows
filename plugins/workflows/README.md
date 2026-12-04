@@ -16,6 +16,10 @@ registry as skills.
 
 Plus `.mcp.json`, which registers the Conductor MCP server
 (`conductor mcp serve`). The skills call its tools to launch and inspect runs.
+It starts the server with `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`,
+which the runs it launches inherit, so the workflows' `type: decision` steps
+work (Conductor 0.1.49 or later). Without it those steps fall back to the
+slower path they replace.
 
 Every skill is **manual only** (`disable-model-invocation: true`). The model
 never starts a workflow on its own. You invoke the skill.

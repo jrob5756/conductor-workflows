@@ -9,7 +9,10 @@
         "--toolsets", "runs",
         "--toolsets", "introspect",
         "--toolsets", "diagnose"
-      ]
+      ],
+      "env": {
+        "COPILOT_CLI_ENABLED_FEATURE_FLAGS": "DECISIONS_API"
+      }
     }
   }
 }

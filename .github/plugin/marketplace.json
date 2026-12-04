@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Plugin marketplace for the conductor-workflows registry — skills that invoke Conductor multi-agent workflows",
-    "version": "0.6.0",
+    "version": "0.6.1",
     "pluginRoot": "./plugins"
   },
   "plugins": [
@@ -13,7 +13,7 @@
       "name": "workflows",
       "source": "./workflows",
       "description": "Invoke Conductor workflows from this registry as manually-run skills: ship, pr-review, sdd-design, sdd-plan, sdd-implement, and monitor, which watches a run and auto-recovers it from failures. Includes the Conductor MCP server.",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "author": {
         "name": "jrob5756"
       },
