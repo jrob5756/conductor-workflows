@@ -15,7 +15,7 @@ from pathlib import Path
 from common import case_dir, emit, load_state, read_stdin_json, save_state, state_lock
 
 NONE = {"ok": True, "has_case": False, "case_id": "", "fingerprint": "", "kind": "", "public_workflow": False,
-        "workflow_label": "", "workflow_path": "", "occurrences": 0, "bundle": ""}
+        "workflow_label": "", "workflow_path": "", "occurrences": 0, "bundle": "", "handed_over": False}
 
 
 def main() -> None:
@@ -49,6 +49,7 @@ def main() -> None:
         "workflow_path": case.get("workflow_path", ""),
         "occurrences": int(case.get("occurrences") or 1),
         "bundle": bundle,
+        "handed_over": bool(sig.get("handoff")),
         "summary": f"Analyzing {case.get('kind', 'a problem')} in {case.get('workflow_label')} ({fp}).",
     })
 

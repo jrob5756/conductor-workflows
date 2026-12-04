@@ -278,6 +278,10 @@ def build_bundle(fp: str, sig: dict, occ: dict, run: RunLog | None, start: dict,
         *(timeline(run, occ.get("event_index", -1), redactor) if run else ["(event log no longer available)"]),
         "```",
     ]
+    if sig.get("handoff_reason"):
+        lines += ["", "## The local supervisor's diagnosis", "",
+                  "Written from the full local evidence, then redacted like the rest of this bundle.", "",
+                  redactor.text(sig["handoff_reason"])]
     if public and run and occ.get("step"):
         excerpt = yaml_excerpt(run.yaml_source, occ["step"])
         if excerpt:

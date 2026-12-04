@@ -29,6 +29,11 @@ def handed_to_supervisor(workflow: str, *, path: Path | None = None, now=None) -
     return bool(workflow) and workflow in (state.get("watch") or [])
 
 
+def handed_over_verdict(verdict: str, *, public: bool) -> str:
+    """Where a supervisor's engine hand-off is filed: a public workflow bug the analyst found, else the engine."""
+    return verdict if verdict == "engine" or (verdict == "workflow" and public) else "engine"
+
+
 def check(draft: dict, removed: dict[str, str], *, public: bool, engine_repo: str, workflows_repo: str) -> dict:
     """Pure decision for one draft: target repository, problems and leaks."""
     verdict = str(draft.get("verdict") or "")
@@ -66,15 +71,19 @@ def main() -> None:
     removed_file = folder / "removed.json"
     removed = json.loads(removed_file.read_text(encoding="utf-8")) if removed_file.is_file() else {}
 
-    result = check(cfg.get("draft") or {}, removed, public=bool(case.get("public")),
+    with state_lock(state_path):
+        from_supervisor = bool(load_state(state_path)["signatures"].get(fp, {}).get("handoff"))
+    draft = cfg.get("draft") or {}
+    if from_supervisor:
+        draft = {**draft, "verdict": handed_over_verdict(str(draft.get("verdict") or ""), public=bool(case.get("public")))}
+
+    result = check(draft, removed, public=bool(case.get("public")),
                    engine_repo=cfg["engine_repo"], workflows_repo=cfg["workflows_repo"])
     case["attempts"] = int(case.get("attempts") or 0) + 1
     write_private(folder / "case.json", json.dumps(case, indent=2))
 
-    with state_lock(state_path):
-        from_supervisor = bool(load_state(state_path)["signatures"].get(fp, {}).get("handoff"))
     # An engine bug the supervisor handed over is never handed back to it.
-    if (str((cfg.get("draft") or {}).get("verdict") or "") == "workflow" and not from_supervisor
+    if (str(draft.get("verdict") or "") == "workflow" and not from_supervisor
             and handed_to_supervisor(str(case.get("workflow") or ""))):
         result["problems"].append("handed to the supervisor, which fixes this workflow locally")
     private_workflow_bug = any(p.startswith(("a bug in a private workflow", "handed to the supervisor"))

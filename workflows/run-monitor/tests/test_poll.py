@@ -141,11 +141,13 @@ class SupervisorHandOffTests(unittest.TestCase):
             "open": {"status": "analyzing", "runs": ["b.events.jsonl"], "kind": "step_failed", "step": ""},
             "other": {"status": "dismissed", "runs": ["c.events.jsonl"], "kind": "workflow_failed", "step": "poll"},
         }
-        handoffs = {"a.events.jsonl": {"verdict": "engine", "step": "poll"}, "b.events.jsonl": {"verdict": "engine"}}
+        handoffs = {"a.events.jsonl": {"verdict": "engine", "step": "poll", "reason": "cache deleted"},
+                    "b.events.jsonl": {"verdict": "engine"}}
         notes = poll.adopt_handoffs(state, handoffs, utc_now())
         self.assertEqual(len(notes), 1)
         self.assertEqual(state["queue"], ["closed"])
         self.assertEqual(state["signatures"]["closed"]["status"], "queued")
+        self.assertEqual(state["signatures"]["closed"]["handoff_reason"], "cache deleted")
         self.assertNotIn("reason", state["signatures"]["closed"])
         self.assertEqual(state["signatures"]["open"]["handoff"], "engine")
         self.assertEqual(state["signatures"]["open"]["status"], "analyzing")

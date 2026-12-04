@@ -16,6 +16,7 @@
 #     │  engine | workflow | environment | noise;
 #     │  search existing issues; draft generic issue
 #     ├── environment / noise ──→ dismiss_case ──→ $end
+#     │   (not for an engine bug a supervisor handed over: you decide those)
 #     ↓                          │
 #   leak_check (script)          │
 #     │  route by verdict; scan draft for personal data
@@ -208,6 +209,18 @@ agents:
       request numbers from elsewhere, run ids, hashes, workflow inputs,
       prompts, or anything from the code or documents the run worked on. Do
       not add a fingerprint or footer; the filer appends it.
+      {% if prepare.output.handed_over | default(false) %}
+
+      ## A local supervisor judged this a Conductor engine bug
+
+      The supervisor that fixes this workflow's own code read the full local
+      evidence and found nothing to fix in the workflow; its redacted
+      diagnosis is in the bundle. A human decides at the gate either way, so
+      always draft an issue: an `engine` issue for
+      `{{ workflow.input.engine_repo }}`, unless you find a real defect in a
+      public workflow. If you doubt it, still draft it, keep your own verdict,
+      set confidence `low` and say why in `reason`.
+      {% endif %}
       {% if leak_check is defined and leak_check.output.case_id == prepare.output.case_id and not leak_check.output.clean %}
 
       ## Your previous draft was rejected
@@ -246,7 +259,7 @@ agents:
         description: URL of an existing issue in the target repository that already covers this problem, otherwise empty.
     routes:
       - to: leak_check
-        when: "{{ output.verdict in ['engine', 'workflow'] }}"
+        when: "{{ output.verdict in ['engine', 'workflow'] or prepare.output.handed_over | default(false) }}"
       - to: dismiss_case
 
   - name: dismiss_case
@@ -317,6 +330,10 @@ agents:
       ## Run issue: {{ prepare.output.kind | replace('_', ' ') }} in {{ prepare.output.workflow_label }}
 
       Seen {{ prepare.output.occurrences }} time(s). Verdict **{{ analyst.output.verdict }}** ({{ analyst.output.confidence }} confidence): {{ analyst.output.reason }}
+      {% if prepare.output.handed_over | default(false) %}
+
+      The local supervisor judged this a Conductor engine bug, so it is drafted for you whatever the analyst's verdict.
+      {% endif %}
 
       {% if leak_check.output.action == 'comment' %}
       Filing **comments on** {{ leak_check.output.duplicate_of }}

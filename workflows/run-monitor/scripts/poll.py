@@ -202,9 +202,11 @@ def adopt_handoffs(state: dict, handoffs: dict, now) -> list[str]:
     engine = {log: h for log, h in handoffs.items() if isinstance(h, dict) and h.get("verdict") == "engine"}
     notes = []
     for fp, sig in state["signatures"].items():
-        if sig.get("handoff") or not any(handoff_matches(sig, log, h) for log, h in engine.items()):
+        match = next((h for log, h in engine.items() if handoff_matches(sig, log, h)), None)
+        if sig.get("handoff") or match is None:
             continue
         sig["handoff"] = "engine"
+        sig["handoff_reason"] = str(match.get("reason") or "")[:1500]
         if sig.get("status") in ("dismissed", "blocked", "error"):
             sig["status"] = "queued"
             for key in ("reason", "verdict"):

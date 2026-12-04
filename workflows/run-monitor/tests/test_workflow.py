@@ -57,10 +57,16 @@ class IssueRoutingTests(Routing, unittest.TestCase):
         self.assertEqual(self.route("prepare", {"has_case": True}), "analyst")
 
     def test_only_fileable_verdicts_reach_the_leak_check(self):
+        own = {"output": {"handed_over": False}}
         for verdict in ("engine", "workflow"):
-            self.assertEqual(self.route("analyst", {"verdict": verdict}), "leak_check")
+            self.assertEqual(self.route("analyst", {"verdict": verdict}, prepare=own), "leak_check")
         for verdict in ("environment", "noise", "unsure"):
-            self.assertEqual(self.route("analyst", {"verdict": verdict}), "dismiss_case")
+            self.assertEqual(self.route("analyst", {"verdict": verdict}, prepare=own), "dismiss_case")
+
+    def test_an_engine_bug_a_supervisor_handed_over_always_reaches_the_gate_path(self):
+        for verdict in ("environment", "noise"):
+            self.assertEqual(self.route("analyst", {"verdict": verdict}, prepare={"output": {"handed_over": True}}),
+                             "leak_check")
 
     def test_a_draft_reaches_github_only_through_the_gate_or_autopilot(self):
         base = {"retry": False, "blocked": False, "auto_file": False, "auto_skip": False}

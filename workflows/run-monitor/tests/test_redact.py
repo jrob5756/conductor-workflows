@@ -73,6 +73,14 @@ class LeakCheckDecisionTests(unittest.TestCase):
         same = self.decide(verdict="engine", duplicate_of="https://github.com/microsoft/conductor/issues/9")
         self.assertEqual((same["problems"], same["action"]), ([], "comment"))
 
+    def test_an_engine_bug_the_supervisor_handed_over_is_filed_on_the_engine_unless_a_public_workflow_is_at_fault(self):
+        from leak_check import handed_over_verdict
+
+        for verdict in ("engine", "noise", "environment", ""):
+            self.assertEqual(handed_over_verdict(verdict, public=True), "engine")
+        self.assertEqual(handed_over_verdict("workflow", public=True), "workflow")
+        self.assertEqual(handed_over_verdict("workflow", public=False), "engine")
+
 
 if __name__ == "__main__":
     unittest.main()
