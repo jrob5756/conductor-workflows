@@ -1,0 +1,135 @@
+import importlib.util
+from pathlib import Path
+import unittest
+
+from jinja2 import Environment, StrictUndefined
+import yaml
+
+HERE = Path(__file__).resolve().parents[1]
+WORKFLOW = yaml.safe_load((HERE / "workflow.yaml").read_text())
+AGENTS = {agent["name"]: agent for agent in WORKFLOW["agents"]}
+
+spec = importlib.util.spec_from_file_location("release", HERE / "scripts" / "release.py")
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+
+def render(template, **context):
+    return Environment(undefined=StrictUndefined).from_string(template).render(**context)
+
+
+def route(step, output, dry_run=False, **state):
+    context = {"workflow": {"input": {"dry_run": dry_run}}, **state}
+    for candidate in AGENTS[step]["routes"]:
+        when = candidate.get("when")
+        if when is None or render(when, output=output, **context).strip() == "True":
+            return candidate["to"]
+    raise AssertionError(f"no route matched for {output}")
+
+
+class VersionTests(unittest.TestCase):
+    def test_the_default_is_the_next_patch(self):
+        self.assertEqual(release.choose_version("0.1.50", ""), "0.1.51")
+        self.assertEqual(release.choose_version("0.1.9", " "), "0.1.10")
+
+    def test_a_requested_version_must_be_greater_and_plain(self):
+        self.assertEqual(release.choose_version("0.1.50", "v0.2.0"), "0.2.0")
+        for bad in ("0.1.50", "0.1.49", "0.2.0rc1", "0.2"):
+            with self.subTest(bad=bad), self.assertRaises(release.ReleaseError):
+                release.choose_version("0.1.50", bad)
+
+    def test_tags_compare_numerically(self):
+        self.assertEqual(release.highest_tag(["v0.1.9", "v0.1.10", "v0.1.2", "nightly"]), "v0.1.10")
+
+    def test_the_latest_published_release_skips_drafts(self):
+        releases = [
+            {"tagName": "v0.1.50", "isDraft": False, "publishedAt": "2026-12-05T00:00:00Z"},
+            {"tagName": "v0.1.51", "isDraft": True, "publishedAt": ""},
+            {"tagName": "v0.1.49", "isDraft": False, "publishedAt": "2026-12-01T00:00:00Z"},
+        ]
+        self.assertEqual(release.latest_published(releases), "v0.1.50")
+
+
+class PyprojectTests(unittest.TestCase):
+    TEXT = '[build-system]\nrequires = ["hatchling"]\n\n[project]\nname = "conductor-cli"\nversion = "0.1.50"\n\n[tool.x]\nversion = "0.1.50"\n'
+
+    def test_only_the_project_version_changes(self):
+        updated = release.set_project_version(self.TEXT, "0.1.50", "0.1.51")
+        self.assertEqual(release.project_version(updated), "0.1.51")
+        self.assertIn('[tool.x]\nversion = "0.1.50"', updated)
+
+    def test_a_mismatched_version_is_refused(self):
+        with self.assertRaises(release.ReleaseError):
+            release.set_project_version(self.TEXT, "0.1.49", "0.1.51")
+
+
+class LockDiffTests(unittest.TestCase):
+    def test_only_the_project_version_line_may_change(self):
+        ok = 'diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n@@ -9 +9 @@\n-version = "0.1.50"\n+version = "0.1.51"\n'
+        self.assertTrue(release.lock_diff_ok(ok, "0.1.50", "0.1.51"))
+        relocked = ok + '@@ -16 +16 @@\n-source = { registry = "https://pypi.org/simple" }\n+source = { registry = "https://internal/simple" }\n'
+        self.assertFalse(release.lock_diff_ok(relocked, "0.1.50", "0.1.51"))
+        self.assertFalse(release.lock_diff_ok("", "0.1.50", "0.1.51"))
+
+
+class ChangelogTests(unittest.TestCase):
+    TEXT = "# Changelog\n\n## [Unreleased]\n\n<!-- towncrier release notes start -->\n\n## [0.1.51] - 2026-12-08\n\n### Fixed\n\n- A fix (#694)\n\n## [0.1.50] - 2026-12-05\n\n### Added\n\n- Old\n"
+
+    def test_the_new_section_is_extracted_without_its_heading(self):
+        self.assertEqual(release.changelog_section(self.TEXT, "0.1.51"), "### Fixed\n\n- A fix (#694)")
+        self.assertEqual(release.section_count(self.TEXT, "0.1.51"), 1)
+        self.assertEqual(release.changelog_section(self.TEXT, "0.1.52"), "")
+
+    def test_fragments_exclude_the_readme(self):
+        self.assertEqual(release.fragment_names(["changelog.d/README.md", "changelog.d/694.fixed.md",
+                                                 "changelog.d/+slug.added.md", "changelog.d/.gitkeep"]),
+                         ["+slug.added.md", "694.fixed.md"])
+
+    def test_only_release_files_may_change(self):
+        paths = ["CHANGELOG.md", "pyproject.toml", "uv.lock", "changelog.d/+slug.fixed.md", "src/x.py"]
+        self.assertEqual(release.outside_release(paths), ["src/x.py"])
+
+    def test_commits_carry_their_pr_number(self):
+        commits = release.parse_commits("abc\ta\t2026-12-06\tfix(x): y (#700)\ndef\td\t2026-12-06\tchore: z\n")
+        self.assertEqual([c["pr"] for c in commits], [700, 0])
+
+
+class OriginTests(unittest.TestCase):
+    def test_only_microsoft_conductor_is_accepted(self):
+        for url in ("git@github.com:microsoft/conductor.git", "https://github.com/microsoft/conductor"):
+            self.assertTrue(release.ORIGIN.search(url), url)
+        for url in ("git@github.com:jrob5756/conductor.git", "https://github.com/microsoft/conductor-fork"):
+            self.assertFalse(release.ORIGIN.search(url), url)
+
+
+class RoutingTests(unittest.TestCase):
+    def test_nothing_pending_ends_successfully(self):
+        self.assertEqual(route("release_state", {"ok": True, "nothing_to_release": True}), "nothing_to_release")
+        self.assertEqual(AGENTS["nothing_to_release"]["status"], "success")
+        self.assertEqual(route("release_state", {"ok": False}), "failed")
+        self.assertEqual(route("release_state", {"ok": True, "nothing_to_release": False}), "prepare")
+
+    def test_a_dry_run_never_reaches_a_push(self):
+        self.assertEqual(route("build", {"ok": True}, dry_run=True), "discard")
+        self.assertEqual([r["to"] for r in AGENTS["discard"]["routes"]], ["$end"])
+        self.assertEqual(route("build", {"ok": True}), "open_pr")
+        self.assertEqual(route("build", {"ok": False}, dry_run=True), "failed")
+
+    def test_only_the_ci_verified_head_is_merged(self):
+        pr = {"open_pr": {"output": {"head_sha": "a" * 40}}}
+        self.assertEqual(route("ci_wait", {"passed": True, "head_sha": "a" * 40}, **pr), "merge_tag")
+        self.assertEqual(route("ci_wait", {"passed": True, "head_sha": "b" * 40}, **pr), "failed")
+        self.assertEqual(route("ci_wait", {"passed": False, "head_sha": "a" * 40}, **pr), "failed")
+        self.assertIn("--match-head-commit", (HERE / "scripts" / "release.py").read_text())
+
+    def test_there_are_no_human_gates(self):
+        self.assertFalse([a["name"] for a in WORKFLOW["agents"] if a.get("type") in ("human_gate", "questions")])
+
+    def test_only_the_auditor_is_an_agent_and_it_works_in_the_worktree(self):
+        agents = [a["name"] for a in WORKFLOW["agents"] if a.get("type") is None]
+        self.assertEqual(agents, ["auditor"])
+        self.assertEqual(AGENTS["auditor"]["working_dir"], "{{ release_state.output.worktree_path }}")
+
+
+if __name__ == "__main__":
+    unittest.main()

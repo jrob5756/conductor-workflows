@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Deterministic steps of the conductor-release workflow.
+
+Usage:
+    release.py state  <repo> <version> <force>
+    release.py prepare <state_json>
+    release.py build   <state_json>
+    release.py open-pr <state_json> <audit_json>
+    release.py merge-tag <state_json> <pr_number> <head_sha>
+    release.py verify  <state_json>
+    release.py discard <state_json>
+
+Every subcommand prints one JSON object and exits 0; the workflow routes on its
+fields. `ok` false always carries the reason in `error`.
+
+The release contract is microsoft/conductor's own (docs/release-checklist.md,
+changelog.d/README.md): pyproject.toml is the only hand-edited version, uv.lock
+is regenerated, towncrier compiles changelog.d/ into CHANGELOG.md, and pushing
+a `vX.Y.Z` tag on the merged release commit triggers .github/workflows/release.yml,
+which creates the GitHub Release. Nothing here creates a release directly.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+NAME_WITH_OWNER = "microsoft/conductor"
+ORIGIN = re.compile(r"github\.com[:/]microsoft/conductor(\.git)?/?$", re.IGNORECASE)
+VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+PR_REF = re.compile(r"\(#(\d+)\)\s*$")
+RELEASE_FILES = {"CHANGELOG.md", "pyproject.toml", "uv.lock"}
+MARKER = "<!-- towncrier release notes start -->"
+# uv relocks against whatever index the shell points at; the lock must keep
+# the sources it already records, so the version bump resolves offline from
+# the lock alone.
+UV_ENV_DROP = ("UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_EXTRA_INDEX_URL", "UV_FROZEN", "UV_LOCKED")
+EXPECTED_ASSETS = ("constraints.txt", "constraints.txt.sha256")
+RUN_APPEAR_SECONDS = 300
+RUN_FINISH_SECONDS = 2700
+POLL_SECONDS = 15
+
+
+def run(args: list[str], cwd: str | None = None, env: dict | None = None,
+        timeout: int = 300) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, cwd=cwd, env=env,  # noqa: S603
+                              timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "", f"{args[0]} could not complete: {exc}"
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+class ReleaseError(Exception):
+    pass
+
+
+def must(args: list[str], cwd: str | None = None, **kwargs) -> str:
+    rc, out, err = run(args, cwd=cwd, **kwargs)
+    if rc != 0:
+        raise ReleaseError(f"`{' '.join(args)}` failed: {err or out or f'exit {rc}'}")
+    return out
+
+
+def gh_json(args: list[str]) -> object:
+    out = must(["gh", *args])
+    try:
+        return json.loads(out or "null")
+    except json.JSONDecodeError as exc:
+        raise ReleaseError(f"gh {' '.join(args[:2])} returned invalid JSON: {exc}") from exc
+
+
+# --------------------------------------------------------------------------
+# Pure helpers (unit tested)
+# --------------------------------------------------------------------------
+
+def parse_version(text: str) -> tuple[int, int, int] | None:
+    match = VERSION.match(text.strip())
+    return tuple(int(part) for part in match.groups()) if match else None  # type: ignore[return-value]
+
+
+def next_patch(current: str) -> str:
+    parsed = parse_version(current)
+    if parsed is None:
+        raise ReleaseError(f"Current version {current!r} is not X.Y.Z.")
+    return f"{parsed[0]}.{parsed[1]}.{parsed[2] + 1}"
+
+
+def choose_version(current: str, requested: str) -> str:
+    """The requested version, validated, or the next patch."""
+    requested = requested.strip().removeprefix("v")
+    if not requested:
+        return next_patch(current)
+    parsed, base = parse_version(requested), parse_version(current)
+    if parsed is None:
+        raise ReleaseError(f"Requested version {requested!r} is not X.Y.Z (pre-releases are not supported).")
+    if base is None or parsed <= base:
+        raise ReleaseError(f"Requested version {requested} is not greater than the current {current}.")
+    return requested
+
+
+def highest_tag(tags: list[str]) -> str:
+    versions = [(tuple(int(p) for p in m.groups()), tag) for tag in tags if (m := TAG.match(tag))]
+    return max(versions)[1] if versions else ""
+
+
+def latest_published(releases: list[dict]) -> str:
+    """Tag of the most recently published non-draft release, pre-releases included."""
+    published = [r for r in releases if not r.get("isDraft") and r.get("publishedAt") and r.get("tagName")]
+    return max(published, key=lambda r: r["publishedAt"])["tagName"] if published else ""
+
+
+def fragment_names(paths: list[str]) -> list[str]:
+    names = [Path(p).name for p in paths]
+    return sorted(n for n in names if n != "README.md" and not n.startswith("."))
+
+
+def project_version(pyproject: str) -> str:
+    section = re.search(r"^\[project\]\s*$(.*?)(?=^\[|\Z)", pyproject, re.MULTILINE | re.DOTALL)
+    match = section and re.search(r'^version\s*=\s*"([^"]+)"', section.group(1), re.MULTILINE)
+    if not match:
+        raise ReleaseError("pyproject.toml has no [project] version.")
+    return match.group(1)
+
+
+def set_project_version(pyproject: str, old: str, new: str) -> str:
+    start = re.search(r"^\[project\]\s*$", pyproject, re.MULTILINE)
+    if not start:
+        raise ReleaseError("pyproject.toml has no [project] table.")
+    head, tail = pyproject[: start.end()], pyproject[start.end():]
+    updated, count = re.subn(rf'^version\s*=\s*"{re.escape(old)}"', f'version = "{new}"', tail,
+                             count=1, flags=re.MULTILINE)
+    if count != 1:
+        raise ReleaseError(f'pyproject.toml [project] has no version = "{old}".')
+    return head + updated
+
+
+def lock_diff_ok(diff: str, old: str, new: str) -> bool:
+    """True when the only change to uv.lock is conductor-cli's version line."""
+    changed = [line for line in diff.splitlines()
+               if line[:1] in "+-" and not line.startswith(("+++", "---"))]
+    return changed == [f'-version = "{old}"', f'+version = "{new}"']
+
+
+def changelog_section(changelog: str, version: str) -> str:
+    """The `## [version] - date` section's text, without the heading."""
+    pattern = rf"^## \[{re.escape(version)}\] - .*?$\n(.*?)(?=^## \[|\Z)"
+    match = re.search(pattern, changelog, re.MULTILINE | re.DOTALL)
+    return match.group(1).strip() if match else ""
+
+
+def section_count(changelog: str, version: str) -> int:
+    return len(re.findall(rf"^## \[{re.escape(version)}\] - ", changelog, re.MULTILINE))
+
+
+def parse_commits(log: str) -> list[dict]:
+    commits = []
+    for line in log.splitlines():
+        sha, short, date, subject = (line.split("\t", 3) + ["", "", ""])[:4]
+        if not sha:
+            continue
+        pr = PR_REF.search(subject)
+        commits.append({"sha": sha, "short": short, "date": date, "subject": subject,
+                        "pr": int(pr.group(1)) if pr else 0})
+    return commits
+
+
+def outside_release(paths: list[str]) -> list[str]:
+    return sorted(p for p in paths if p not in RELEASE_FILES and not p.startswith("changelog.d/"))
+
+
+def changed_paths(worktree: str) -> list[str]:
+    """Tracked changes against HEAD (staged or not, deletions included) plus untracked files."""
+    tracked = must(["git", "diff", "--name-only", "HEAD"], cwd=worktree).splitlines()
+    untracked = must(["git", "ls-files", "--others", "--exclude-standard"], cwd=worktree).splitlines()
+    return sorted({p for p in tracked + untracked if p})
+
+
+def pr_body(state: dict, audit: dict, section: str) -> str:
+    lines = [
+        f"## Release {state['version']}",
+        "",
+        f"Previous release: `{state['last_tag']}`. Audited all **{len(state['commits'])}** commits in "
+        f"`{state['last_tag']}..{state['base_sha'][:8]}`.",
+        "",
+        (audit.get("audit") or "").strip(),
+        "",
+        "### Changelog",
+        "",
+        section or "_(empty)_",
+        "",
+    ]
+    notes = [n for n in (audit.get("notes") or []) if str(n).strip()]
+    if notes:
+        lines += ["### Notes", "", *[f"- {n}" for n in notes], ""]
+    lines += [
+        "### Validation",
+        "",
+        "- `make changelog-build` compiled every pending fragment; only `changelog.d/README.md` remains.",
+        "- `uv lock --offline`: the only `uv.lock` change is the `conductor-cli` version.",
+        "- `git diff --check` is clean, and the diff touches only CHANGELOG.md, changelog.d/, "
+        "pyproject.toml and uv.lock.",
+        "- Lint, type checks and tests run in this pull request's CI (Linux and Windows).",
+        "",
+        f"After this merges, the conductor-release workflow tags the merge commit `{state['tag']}`, "
+        "which triggers the Release workflow.",
+    ]
+    return "\n".join(lines).strip() + "\n"
+
+
+# --------------------------------------------------------------------------
+# Subcommands
+# --------------------------------------------------------------------------
+
+def state(repo_arg: str, requested: str, force: str) -> dict:
+    repo = os.path.abspath(os.path.expanduser(repo_arg or "."))
+    root = must(["git", "rev-parse", "--show-toplevel"], cwd=repo)
+    origin = must(["git", "remote", "get-url", "origin"], cwd=root)
+    if not ORIGIN.search(origin):
+        raise ReleaseError(f"{root}'s origin is {origin}, not github.com/{NAME_WITH_OWNER}.")
+    must(["git", "fetch", "origin", "--prune", "--tags", "--force"], cwd=root)
+    base_sha = must(["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=root)
+
+    releases = gh_json(["release", "list", "-R", NAME_WITH_OWNER, "--limit", "30",
+                        "--json", "tagName,isDraft,isPrerelease,publishedAt"])
+    last_tag = latest_published(releases if isinstance(releases, list) else [])
+    if not last_tag:
+        raise ReleaseError("No published GitHub Release found.")
+    rc, _, _ = run(["git", "merge-base", "--is-ancestor", last_tag, base_sha], cwd=root)
+    if rc != 0:
+        raise ReleaseError(f"The latest published release {last_tag} is not reachable from origin/main.")
+    reachable = must(["git", "tag", "--merged", base_sha, "--list", "v*"], cwd=root).split()
+    top = highest_tag(reachable)
+    if top != last_tag:
+        raise ReleaseError(f"The highest tag on origin/main is {top}, but the latest published release is "
+                           f"{last_tag}. A release may be half-published; finish or clean it up by hand.")
+
+    current = project_version(must(["git", "show", f"{base_sha}:pyproject.toml"], cwd=root))
+    if current != last_tag[1:]:
+        raise ReleaseError(f"origin/main's pyproject.toml is {current}, but the latest release is {last_tag}. "
+                           "A release may already be in progress (merged but not tagged).")
+    if section_count(must(["git", "show", f"{base_sha}:CHANGELOG.md"], cwd=root), current) != 1:
+        raise ReleaseError(f"origin/main's CHANGELOG.md has no single ## [{current}] section.")
+
+    commits = parse_commits(must(["git", "log", "--reverse", "--format=%H%x09%h%x09%ad%x09%s",
+                                  "--date=short", f"{last_tag}..{base_sha}"], cwd=root))
+    fragments = fragment_names(must(["git", "ls-tree", "--name-only", base_sha, "changelog.d/"],
+                                    cwd=root).splitlines())
+    common = {"repo_root": root, "name_with_owner": NAME_WITH_OWNER, "base_sha": base_sha,
+              "last_tag": last_tag, "current_version": current, "commits": commits,
+              "fragments": fragments}
+    if not commits:
+        return {**common, "nothing_to_release": True, "reason": f"No commits since {last_tag}."}
+    if not fragments and force != "true":
+        return {**common, "nothing_to_release": True,
+                "reason": f"{len(commits)} commit(s) since {last_tag}, but no changelog fragments are pending."}
+
+    open_prs = gh_json(["pr", "list", "-R", NAME_WITH_OWNER, "--state", "open", "--limit", "100",
+                        "--json", "number,headRefName,url"])
+    in_flight = [p for p in (open_prs or []) if str(p.get("headRefName", "")).startswith("chore/release-")]
+    if in_flight:
+        raise ReleaseError("A release pull request is already open: "
+                           + ", ".join(p["url"] for p in in_flight) + ". Merge or close it first.")
+
+    version = choose_version(current, requested)
+    tag, branch = f"v{version}", f"chore/release-{version}"
+    worktree = os.path.join(os.path.dirname(root), os.path.basename(root) + ".worktrees", f"release-{version}")
+    if must(["git", "tag", "--list", tag], cwd=root):
+        raise ReleaseError(f"Tag {tag} already exists locally.")
+    if must(["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"], cwd=root):
+        raise ReleaseError(f"Tag {tag} already exists on origin.")
+    if run(["gh", "release", "view", tag, "-R", NAME_WITH_OWNER, "--json", "tagName"])[0] == 0:
+        raise ReleaseError(f"GitHub Release {tag} already exists.")
+    if run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root)[0] == 0:
+        raise ReleaseError(f"Local branch {branch} already exists; inspect it and delete it to retry.")
+    if must(["git", "ls-remote", "--heads", "origin", branch], cwd=root):
+        raise ReleaseError(f"Branch {branch} already exists on origin; inspect it and delete it to retry.")
+    if os.path.exists(worktree):
+        raise ReleaseError(f"{worktree} already exists; inspect it and remove it to retry.")
+    return {**common, "nothing_to_release": False, "reason": "", "version": version, "tag": tag,
+            "branch": branch, "worktree_path": worktree}
+
+
+def prepare(st: dict) -> dict:
+    os.makedirs(os.path.dirname(st["worktree_path"]), exist_ok=True)
+    must(["git", "worktree", "add", st["worktree_path"], "-b", st["branch"], st["base_sha"]],
+         cwd=st["repo_root"])
+    return {"worktree_path": st["worktree_path"]}
+
+
+def build(st: dict) -> dict:
+    wt, old, new = st["worktree_path"], st["current_version"], st["version"]
+    stray = outside_release(changed_paths(wt))
+    if stray:
+        raise ReleaseError("The audit changed files outside changelog.d/: " + ", ".join(stray))
+    pending = fragment_names(os.listdir(os.path.join(wt, "changelog.d")))
+    if not pending:
+        raise ReleaseError("No changelog fragments to compile; the release would have empty notes.")
+
+    must(["make", "changelog-build", f"VERSION={new}"], cwd=wt, timeout=600)
+    left = fragment_names(os.listdir(os.path.join(wt, "changelog.d")))
+    if left:
+        raise ReleaseError("towncrier left fragments behind: " + ", ".join(left))
+    changelog = Path(wt, "CHANGELOG.md").read_text(encoding="utf-8")
+    if section_count(changelog, new) != 1 or changelog.count(MARKER) != 1:
+        raise ReleaseError(f"CHANGELOG.md must have exactly one ## [{new}] section and one towncrier marker.")
+
+    pyproject = Path(wt, "pyproject.toml")
+    pyproject.write_text(set_project_version(pyproject.read_text(encoding="utf-8"), old, new), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in UV_ENV_DROP}
+    must(["uv", "lock", "--offline"], cwd=wt, env=env, timeout=600)
+    if not lock_diff_ok(must(["git", "diff", "-U0", "--", "uv.lock"], cwd=wt), old, new):
+        raise ReleaseError("uv lock changed more than conductor-cli's version; refusing to release it.")
+
+    changed = changed_paths(wt)
+    stray = outside_release(changed)
+    if stray:
+        raise ReleaseError("Release prep changed unexpected files: " + ", ".join(stray))
+    must(["git", "diff", "--check"], cwd=wt)
+    return {"changelog_section": changelog_section(changelog, new), "fragments_compiled": pending,
+            "files": sorted(changed)}
+
+
+def open_pr(st: dict, audit: dict) -> dict:
+    wt, version = st["worktree_path"], st["version"]
+    section = changelog_section(Path(wt, "CHANGELOG.md").read_text(encoding="utf-8"), version)
+    must(["git", "add", "-A", "--", "CHANGELOG.md", "changelog.d", "pyproject.toml", "uv.lock"], cwd=wt)
+    must(["git", "commit", "-m", f"chore(release): cut {version}"], cwd=wt)
+    must(["git", "push", "-u", "origin", st["branch"]], cwd=wt, timeout=600)
+    url = must(["gh", "pr", "create", "-R", NAME_WITH_OWNER, "--base", "main", "--head", st["branch"],
+                "--title", f"chore(release): cut {version}", "--body", pr_body(st, audit, section)], cwd=wt)
+    view = gh_json(["pr", "view", url, "-R", NAME_WITH_OWNER, "--json", "number,url,headRefOid"])
+    return {"pr_number": view["number"], "pr_url": view["url"], "head_sha": view["headRefOid"]}
+
+
+def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
+    root, tag, version = st["repo_root"], st["tag"], st["version"]
+    rc, out, err = run(["gh", "pr", "merge", pr, "-R", NAME_WITH_OWNER, "--squash",
+                        "--match-head-commit", head_sha])
+    view = {}
+    for _ in range(12):
+        view = gh_json(["pr", "view", pr, "-R", NAME_WITH_OWNER, "--json", "state,mergeCommit"]) or {}
+        if view.get("state") == "MERGED" and (view.get("mergeCommit") or {}).get("oid"):
+            break
+        time.sleep(5)
+    if view.get("state") != "MERGED":
+        raise ReleaseError(f"PR #{pr} did not merge: {err or out or view.get('state')}")
+    merge_sha = view["mergeCommit"]["oid"]
+    run(["git", "push", "origin", "--delete", st["branch"]], cwd=root)
+
+    must(["git", "fetch", "origin", "--prune", "--tags"], cwd=root)
+    if run(["git", "merge-base", "--is-ancestor", merge_sha, "origin/main"], cwd=root)[0] != 0:
+        raise ReleaseError(f"Merge commit {merge_sha} is not on origin/main.")
+    if project_version(must(["git", "show", f"{merge_sha}:pyproject.toml"], cwd=root)) != version:
+        raise ReleaseError(f"pyproject.toml at {merge_sha} is not {version}.")
+    if section_count(must(["git", "show", f"{merge_sha}:CHANGELOG.md"], cwd=root), version) != 1:
+        raise ReleaseError(f"CHANGELOG.md at {merge_sha} has no single ## [{version}] section.")
+    if must(["git", "tag", "--list", tag], cwd=root) or \
+            must(["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"], cwd=root):
+        raise ReleaseError(f"Tag {tag} appeared while the release PR was open; not moving it.")
+    must(["git", "tag", tag, merge_sha], cwd=root)
+    must(["git", "push", "origin", f"refs/tags/{tag}"], cwd=root)
+    return {"merge_sha": merge_sha}
+
+
+def verify(st: dict) -> dict:
+    tag = st["tag"]
+    deadline, run_id, url = time.monotonic() + RUN_APPEAR_SECONDS, None, ""
+    while run_id is None:
+        runs = gh_json(["run", "list", "-R", NAME_WITH_OWNER, "--workflow", "release.yml", "--branch", tag,
+                        "--json", "databaseId,status,conclusion,url", "--limit", "5"]) or []
+        if runs:
+            run_id, url = runs[0]["databaseId"], runs[0]["url"]
+        elif time.monotonic() > deadline:
+            raise ReleaseError(f"No Release workflow run started for {tag} within {RUN_APPEAR_SECONDS}s.")
+        else:
+            time.sleep(POLL_SECONDS)
+    deadline = time.monotonic() + RUN_FINISH_SECONDS
+    while True:
+        view = gh_json(["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "status,conclusion"]) or {}
+        if view.get("status") == "completed":
+            break
+        if time.monotonic() > deadline:
+            raise ReleaseError(f"The Release workflow ({url}) did not finish within {RUN_FINISH_SECONDS}s.")
+        time.sleep(POLL_SECONDS)
+    if view.get("conclusion") != "success":
+        raise ReleaseError(f"The Release workflow concluded {view.get('conclusion')}: {url}. "
+                           f"The tag {tag} is published; fix forward, do not move it.")
+
+    release = gh_json(["release", "view", tag, "-R", NAME_WITH_OWNER, "--json", "url,assets,isDraft"]) or {}
+    assets = sorted(a.get("name", "") for a in release.get("assets") or [])
+    missing = [n for n in EXPECTED_ASSETS if n not in assets]
+    if not any(a.endswith(".whl") for a in assets):
+        missing.append("*.whl")
+    if not any(a.endswith(".tar.gz") for a in assets):
+        missing.append("*.tar.gz")
+    if missing:
+        raise ReleaseError(f"Release {tag} is missing assets: {', '.join(missing)}.")
+    # The squash-merged release commit is on main and tagged, so the local
+    # branch (which git sees as unmerged) and its clean worktree can go.
+    notes = cleanup(st, force=True)
+    return {"release_url": release.get("url", ""), "run_url": url, "assets": assets, "cleanup": notes}
+
+
+def cleanup(st: dict, *, force: bool = False) -> list[str]:
+    root, notes = st["repo_root"], []
+    if os.path.exists(st["worktree_path"]):
+        args = ["git", "worktree", "remove", *(["--force"] if force else []), st["worktree_path"]]
+        rc, _, err = run(args, cwd=root)
+        notes.append(f"Removed {st['worktree_path']}." if rc == 0 else f"Kept {st['worktree_path']}: {err}")
+    run(["git", "worktree", "prune"], cwd=root)
+    rc, _, err = run(["git", "branch", "-D" if force else "-d", st["branch"]], cwd=root)
+    notes.append(f"Deleted branch {st['branch']}." if rc == 0 else f"Kept branch {st['branch']}: {err}")
+    return notes
+
+
+def discard(st: dict) -> dict:
+    """Dry run: throw the prepared worktree and branch away, never pushed."""
+    return {"cleanup": cleanup(st, force=True)}
+
+
+def main(argv: list[str]) -> dict:
+    if not argv:
+        return {"ok": False, "error": "Usage: release.py <subcommand> ..."}
+    command, args = argv[0], argv[1:]
+    try:
+        if command == "state" and len(args) == 3:
+            result = state(*args)
+        elif command == "prepare" and len(args) == 1:
+            result = prepare(json.loads(args[0]))
+        elif command == "build" and len(args) == 1:
+            result = build(json.loads(args[0]))
+        elif command == "open-pr" and len(args) == 2:
+            result = open_pr(json.loads(args[0]), json.loads(args[1]))
+        elif command == "merge-tag" and len(args) == 3:
+            result = merge_tag(json.loads(args[0]), args[1], args[2])
+        elif command == "verify" and len(args) == 1:
+            result = verify(json.loads(args[0]))
+        elif command == "discard" and len(args) == 1:
+            result = discard(json.loads(args[0]))
+        else:
+            return {"ok": False, "error": f"Bad arguments for release.py {command}."}
+    except (ReleaseError, OSError, json.JSONDecodeError, KeyError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "error": "", **result}
+
+
+if __name__ == "__main__":
+    print(json.dumps(main(sys.argv[1:])))

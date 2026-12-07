@@ -12,6 +12,7 @@ registry as skills.
 | `sdd-design` | The `sdd-design` workflow: a reviewed solution design document |
 | `sdd-plan` | The `sdd-plan` workflow: design plus implementation plan, or the plan only from an existing design |
 | `sdd-implement` | The `sdd-implement` workflow: implements a plan epic by epic in its own git worktree |
+| `conductor-release` | The `conductor-release` workflow: cuts a `microsoft/conductor` release if changes are waiting to go out |
 | `monitor` | Watches a run on a schedule, fixes and resumes it after a failure, and stops to ask you when a failure needs a human |
 
 Plus `.mcp.json`, which registers the Conductor MCP server
@@ -43,6 +44,7 @@ drift apart.
 /workflows:sdd-design Add OAuth2 login output docs/auth.design.md
 /workflows:sdd-plan Add OAuth2 login design docs/auth.design.md
 /workflows:sdd-implement docs/auth.plan.md
+/workflows:conductor-release dry run
 /workflows:monitor
 ```
 

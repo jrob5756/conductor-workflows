@@ -1,4 +1,7 @@
 workflows:
+  conductor-release:
+    description: "Cuts a microsoft/conductor release when changelog fragments are pending: audits every commit since the last release, fills changelog gaps, compiles the changelog, bumps the patch version, opens the release PR, merges it once CI passes, tags the merge commit to trigger the Release workflow and verifies the published release. No human gates; `dry_run` stops before anything is pushed"
+    path: workflows/conductor-release/workflow.yaml
   document-review:
     description: "Review-only workflow that scores a markdown document on technical accuracy and readability, short-circuiting if the technical score is below the threshold"
     path: workflows/document/review.yaml

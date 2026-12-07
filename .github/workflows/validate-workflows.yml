@@ -47,6 +47,9 @@ jobs:
       - name: Test ship merge script and routing
         run: python3 -m unittest discover -s workflows/ship/tests -v
 
+      - name: Test conductor-release scripts and routing
+        run: python3 -m unittest discover -s workflows/conductor-release/tests -v
+
       - name: Test implementation escalation routing
         run: python3 -m unittest discover -s workflows/sdd/tests -v
 

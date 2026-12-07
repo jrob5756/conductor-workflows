@@ -1,7 +1,7 @@
 {
   "name": "workflows",
-  "description": "Invoke Conductor workflows from the conductor-workflows registry as manually-run skills, plus the Conductor MCP server. Ships ship (issue to merged PR), pr-review, sdd-design, sdd-plan and sdd-implement, and monitor, which watches a run and recovers it from failures.",
-  "version": "0.6.1",
+  "description": "Invoke Conductor workflows from the conductor-workflows registry as manually-run skills, plus the Conductor MCP server. Ships ship (issue to merged PR), pr-review, sdd-design, sdd-plan, sdd-implement, conductor-release (cuts a microsoft/conductor release), and monitor, which watches a run and recovers it from failures.",
+  "version": "0.7.0",
   "author": {
     "name": "jrob5756"
   },
@@ -20,7 +20,8 @@
     "design",
     "planning",
     "implementation",
-    "monitor"
+    "monitor",
+    "release"
   ],
   "mcpServers": ".mcp.json"
 }

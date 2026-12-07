@@ -1,0 +1,379 @@
+# Conductor Release Workflow
+#
+# Cuts a microsoft/conductor release when changes are waiting to go out, end to
+# end and without gates. It replaces the `conductor-release` skill of the
+# conductor-maintainer plugin; the release contract is the repository's own
+# (docs/release-checklist.md, changelog.d/README.md).
+#
+#   release_state (script)   fetch, find the latest published release, check
+#     ↓                      that main, tags, pyproject.toml and CHANGELOG.md
+#     ↓                      agree, list commits and pending fragments since it
+#     ↓  ↘ nothing_to_release  no pending changelog fragments (or no commits)
+#     ↓  ↘ failed              inconsistent state, or a release already open
+#   prepare (script)         worktree on chore/release-X.Y.Z at the pinned main
+#     ↓
+#   auditor                  audit every commit; add missing fragments and fix
+#     ↓                      stale ones (changelog.d/ only)
+#   build (script)           towncrier, pyproject.toml version, `uv lock
+#     ↓                      --offline`; refuse any other change
+#     ↓  ↘ discard → $end      dry_run: throw the worktree away, push nothing
+#   open_pr (script)         commit, push, open the release PR
+#     ↓
+#   ci_wait (script)         pr-review's CI logic: wait on the pinned head
+#     ↓  ↘ failed              CI did not pass; the PR stays open
+#   merge_tag (script)       squash-merge that head, tag the merge commit and
+#     ↓                      push the tag (the release trigger)
+#   verify (script)          watch release.yml, check the GitHub Release's
+#     ↓                      assets, remove the worktree and branch
+#   $end
+#
+# When there is something to release
+#   Only when changelog.d/ on main holds at least one fragment. Every
+#   user-facing PR adds one, so "no fragments" means only internal changes
+#   landed. `force=true` releases any commits since the last release anyway;
+#   the auditor must then write the fragments, or the build refuses to cut a
+#   release with empty notes.
+#
+# Version
+#   Always the next patch, unless `version` names a greater X.Y.Z.
+#
+# Unattended by design
+#   No human gates. The auditor resolves ambiguity conservatively and records
+#   it in the PR's notes. Every refusal ends the run as failed with the reason,
+#   leaving whatever it made (worktree, branch, PR) in place for a human; the
+#   next run refuses to start while a `chore/release-*` PR is open or the
+#   release branch exists, so it can never cut two releases at once.
+#
+# Testing locally
+#   Lint, type checks and tests run in the release PR's CI on Linux and
+#   Windows, not here: about 270 managed-workspace tests fail on macOS by
+#   design, and the release diff touches no code. `uv lock --offline` runs
+#   without UV_INDEX_URL / UV_DEFAULT_INDEX, so the lock keeps its recorded
+#   sources and changes only the conductor-cli version.
+#
+# Usage
+#   conductor run conductor-release@public --input dry_run=true
+#   conductor run conductor-release@public --input repo=~/src/oss/conductor
+#   conductor run conductor-release@public --input version=0.2.0
+#
+# Requires: git, gh (authenticated with push and merge rights on
+# microsoft/conductor), uv, make and python3 on PATH, and a clone of
+# microsoft/conductor at `repo`.
+
+workflow:
+  name: conductor-release
+  description: Cuts a microsoft/conductor release when changelog fragments are pending — audits every commit since the last release, fills changelog gaps, compiles the changelog, bumps the patch version, opens the release PR, merges it once CI passes, tags the merge commit to trigger the Release workflow and verifies the published release. No human gates; `dry_run` stops before anything is pushed
+  version: "1.0.0"
+  entry_point: release_state
+
+  # Publishing a release and pushing a tag cannot be undone.
+  mcp:
+    destructive: true
+    estimated_minutes: 40
+
+  runtime:
+    provider: copilot
+    default_model: gpt-6.1-sol
+    max_session_seconds: 3600
+
+  input:
+    repo:
+      type: string
+      required: false
+      default: "~/src/oss/conductor"
+      description: "Local clone of microsoft/conductor to release from. Its own checkout is never changed; the release is prepared in a sibling `<repo>.worktrees/release-X.Y.Z` worktree."
+
+    version:
+      type: string
+      required: false
+      default: ""
+      description: "Version to release (X.Y.Z, greater than the current one). Empty releases the next patch version."
+
+    force:
+      type: boolean
+      required: false
+      default: false
+      description: "Release even when no changelog fragments are pending, as long as there are commits since the last release. The auditor then has to write the release notes."
+
+    dry_run:
+      type: boolean
+      required: false
+      default: false
+      description: "Audit and build the release in a throwaway worktree, report the changelog it would publish, then discard it. Nothing is committed, pushed, merged or tagged."
+
+    ignored_checks:
+      type: array
+      required: false
+      default: ["license/cla"]
+      description: "Exact PR check names the CI wait does not wait for or treat as failures, as in pr-review."
+
+  context:
+    mode: explicit
+
+  limits:
+    max_iterations: 20
+    timeout_seconds: 10800
+
+agents:
+  - name: release_state
+    description: Checks that main, tags, releases, pyproject.toml and CHANGELOG.md agree, and decides whether anything is waiting to go out
+    type: script
+    command: python3
+    timeout: 300
+    input:
+      - workflow.input.repo
+      - workflow.input.version
+      - workflow.input.force
+    args:
+      - "{{ workflow.dir }}/scripts/release.py"
+      - state
+      - "{{ workflow.input.repo }}"
+      - "{{ workflow.input.version }}"
+      - "{{ 'true' if workflow.input.force else 'false' }}"
+    routes:
+      - to: failed
+        when: "{{ not output.ok }}"
+      - to: nothing_to_release
+        when: "{{ output.nothing_to_release }}"
+      - to: prepare
+
+  - name: nothing_to_release
+    type: terminate
+    status: success
+    input:
+      - release_state.output.reason
+    reason: "Nothing to release: {{ release_state.output.reason }}"
+
+  - name: prepare
+    description: Cuts the release worktree and branch at the main commit release_state inspected
+    type: script
+    command: python3
+    timeout: 120
+    input:
+      - release_state.output
+    args:
+      - "{{ workflow.dir }}/scripts/release.py"
+      - prepare
+      - "{{ release_state.output | tojson }}"
+    routes:
+      - to: failed
+        when: "{{ not output.ok }}"
+      - to: auditor
+
+  - name: auditor
+    description: Audits every commit since the last release and reconciles changelog.d/ with it
+    working_dir: "{{ release_state.output.worktree_path }}"
+    reasoning:
+      effort: high
+    input:
+      - release_state.output
+      - workflow.input.dry_run
+    system_prompt: |
+      You prepare the release notes for Microsoft Conductor. You read commits,
+      pull requests and diffs, and you edit towncrier fragments in changelog.d/.
+      You never edit any other file, never run `uv lock`, `uv sync`, `uv run`,
+      `make changelog-build` or anything else that writes outside changelog.d/,
+      and never commit, push or touch git state. A later step compiles the
+      changelog and refuses the release if anything else changed.
+    prompt: |
+      You are in `{{ release_state.output.worktree_path }}`, a worktree of
+      microsoft/conductor on `{{ release_state.output.branch }}`, at main
+      `{{ release_state.output.base_sha }}`. The release is
+      **{{ release_state.output.version }}**; the previous one is
+      `{{ release_state.output.last_tag }}`.
+
+      ## Commits since {{ release_state.output.last_tag }} ({{ release_state.output.commits | length }})
+
+      {% for c in release_state.output.commits %}
+      - `{{ c.short }}` {{ c.date }} {{ c.subject }}
+      {% endfor %}
+
+      ## Pending fragments
+
+      {% for f in release_state.output.fragments %}
+      - `changelog.d/{{ f }}`
+      {% else %}
+      - (none)
+      {% endfor %}
+
+      ## What to do
+
+      1. Read `changelog.d/README.md`. It is the fragment contract: names are
+         `<issue>.<category>.md` or `+<slug>.<category>.md`, categories
+         `added`, `fixed`, `changed`, `removed`.
+      2. Audit **every** commit above, in order. Use the PR (`gh pr view <n>
+         -R microsoft/conductor`) and, when the subject and PR are not enough,
+         the diff (`git show --stat <sha>`, `git show <sha>`). Classify each
+         as Added, Changed, Fixed, Removed or Internal (dependency-only,
+         test-only, refactoring, CI, docs for contributors), and say which
+         fragment covers it.
+      3. Reconcile changelog.d/ with the audit:
+         - Add a fragment for every user-visible change that has none. Name it
+           after the issue it fixes when there is one, else the PR number,
+           else `+<slug>`. Do not invent links.
+         - Correct fragment text that is inaccurate or stale (for example a
+           behaviour a later commit changed again), and relink a `+slug`
+           fragment to its PR when one now exists.
+         - Keep every valid existing fragment.
+         - Write for users: what changed for them, not how it was
+           implemented. Match the style of the existing fragments and of the
+           latest sections in CHANGELOG.md.
+      4. When a call is genuinely ambiguous, make the conservative choice
+         (include it, worded neutrally) and record it in `notes`. Nobody is
+         asked before this release is published.
+
+    output:
+      audit:
+        type: string
+        description: "Markdown table with one row per commit, in order: | Commit | PR | Disposition |, where Disposition is the category and the fragment covering it (or Internal and why)."
+      fragments_added:
+        type: array
+        description: File names of fragments you created in changelog.d/.
+      fragments_corrected:
+        type: array
+        description: File names of existing fragments you edited.
+      notes:
+        type: array
+        description: Ambiguous calls you made and anything a maintainer should know before merging. Empty when there are none.
+    routes:
+      - to: build
+
+  - name: build
+    description: Compiles the changelog, bumps pyproject.toml and relocks, and refuses any change beyond those files
+    type: script
+    command: python3
+    timeout: 1200
+    input:
+      - release_state.output
+    args:
+      - "{{ workflow.dir }}/scripts/release.py"
+      - build
+      - "{{ release_state.output | tojson }}"
+    routes:
+      - to: failed
+        when: "{{ not output.ok }}"
+      - to: discard
+        when: "{{ workflow.input.dry_run }}"
+      - to: open_pr
+
+  - name: discard
+    description: Dry run only — removes the release worktree and branch, which were never pushed
+    type: script
+    command: python3
+    timeout: 120
+    input:
+      - release_state.output
+    args:
+      - "{{ workflow.dir }}/scripts/release.py"
+      - discard
+      - "{{ release_state.output | tojson }}"
+    routes:
+      - to: $end
+
+  - name: open_pr
+    description: Commits the release changes, pushes the branch and opens the release pull request
+    type: script
+    command: python3
+    timeout: 900
+    input:
+      - release_state.output
+      - auditor.output
+    args:
+      - "{{ workflow.dir }}/scripts/release.py"
+      - open-pr
+      - "{{ release_state.output | tojson }}"
+      - "{{ auditor.output | tojson }}"
+    routes:
+      - to: failed
+        when: "{{ not output.ok }}"
+      - to: ci_wait
+
+  - name: ci_wait
+    description: Waits for CI on the release PR's head the way pr-review does, and pins the commit that may be merged
+    # pr-review's ci.py, copied with ship's wait_for_ci.py into scripts/ because
+    # a registry fetch downloads only this directory; a test fails if they drift.
+    type: script
+    command: python3
+    timeout: 2400
+    input:
+      - open_pr.output.pr_number
+      - workflow.input.ignored_checks
+    args:
+      - "{{ workflow.dir }}/scripts/wait_for_ci.py"
+      - microsoft/conductor
+      - "{{ open_pr.output.pr_number }}"
+      - "{{ workflow.input.ignored_checks | tojson }}"
+    routes:
+      - to: merge_tag
+        when: "{{ output.passed and output.head_sha == open_pr.output.head_sha }}"
+      - to: failed
+
+  - name: merge_tag
+    description: Squash-merges exactly the CI-verified head, then tags the merge commit and pushes the tag, which triggers the Release workflow
+    type: script
+    command: python3
+    timeout: 600
+    input:
+      - release_state.output
+      - open_pr.output.pr_number
+      - ci_wait.output.head_sha
+    args:
+      - "{{ workflow.dir }}/scripts/release.py"
+      - merge-tag
+      - "{{ release_state.output | tojson }}"
+      - "{{ open_pr.output.pr_number }}"
+      - "{{ ci_wait.output.head_sha }}"
+    routes:
+      - to: failed
+        when: "{{ not output.ok }}"
+      - to: verify
+
+  - name: verify
+    description: Watches the Release workflow for the tag, checks the GitHub Release's assets and cleans up the worktree and branch
+    type: script
+    command: python3
+    timeout: 3300
+    input:
+      - release_state.output
+    args:
+      - "{{ workflow.dir }}/scripts/release.py"
+      - verify
+      - "{{ release_state.output | tojson }}"
+    routes:
+      - to: failed
+        when: "{{ not output.ok }}"
+      - to: $end
+
+  - name: failed
+    type: terminate
+    status: failed
+    input:
+      - release_state.output?
+      - prepare.output?
+      - build.output?
+      - open_pr.output?
+      - ci_wait.output?
+      - merge_tag.output?
+      - verify.output?
+    reason: >-
+      {%- if verify is defined and not verify.output.ok -%}{{ verify.output.error }}
+      {%- elif merge_tag is defined and not merge_tag.output.ok -%}{{ merge_tag.output.error }}
+      {%- elif ci_wait is defined -%}CI did not pass on {{ open_pr.output.pr_url }}; the PR is left open. {{ ci_wait.output.summary or ci_wait.output.error }}
+      {%- elif open_pr is defined and not open_pr.output.ok -%}{{ open_pr.output.error }}
+      {%- elif build is defined and not build.output.ok -%}{{ build.output.error }}
+      {%- elif prepare is defined and not prepare.output.ok -%}{{ prepare.output.error }}
+      {%- else -%}{{ release_state.output.error }}{%- endif -%}
+
+output:
+  status: "{{ 'dry_run' if discard is defined else ('released' if verify is defined and verify.output.ok else ('nothing_to_release' if release_state.output.get('nothing_to_release') else 'failed')) }}"
+  version: "{{ release_state.output.get('version', '') }}"
+  previous_tag: "{{ release_state.output.get('last_tag', '') }}"
+  commits_audited: "{{ release_state.output.get('commits', []) | length }}"
+  audit: "{{ auditor.output.audit if auditor is defined else '' }}"
+  notes: "{{ auditor.output.notes if auditor is defined else [] }}"
+  changelog: "{{ build.output.get('changelog_section', '') if build is defined else '' }}"
+  pr_url: "{{ open_pr.output.get('pr_url', '') if open_pr is defined else '' }}"
+  merge_sha: "{{ merge_tag.output.get('merge_sha', '') if merge_tag is defined else '' }}"
+  release_url: "{{ verify.output.get('release_url', '') if verify is defined else '' }}"
+  release_run_url: "{{ verify.output.get('run_url', '') if verify is defined else '' }}"
+  cleanup: "{{ verify.output.get('cleanup', []) if verify is defined else (discard.output.get('cleanup', []) if discard is defined else []) }}"
