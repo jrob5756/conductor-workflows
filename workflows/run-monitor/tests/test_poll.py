@@ -128,7 +128,10 @@ class SupervisorHandOffTests(unittest.TestCase):
             path.write_text(json.dumps({"last_poll_at": to_iso(utc_now()), "watch": ["inbox-monitor"]}))
             self.assertTrue(leak_check.handed_to_supervisor("inbox-monitor", path=path))
             self.assertFalse(leak_check.handed_to_supervisor("ship", path=path))
-            stale = utc_now() + timedelta(hours=2)
+            # Scheduled passes: an hour apart overnight, or a long fix pass, still count as active.
+            between_passes = utc_now() + timedelta(hours=4)
+            self.assertTrue(leak_check.handed_to_supervisor("inbox-monitor", path=path, now=between_passes))
+            stale = utc_now() + timedelta(hours=6)
             self.assertFalse(leak_check.handed_to_supervisor("inbox-monitor", path=path, now=stale))
             self.assertFalse(leak_check.handed_to_supervisor("inbox-monitor", path=Path(tmp) / "missing.json"))
 

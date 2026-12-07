@@ -24,7 +24,11 @@ from redact import find_leaks
 
 MAX_ATTEMPTS = 3
 FILEABLE = ("engine", "workflow")
-SUPERVISOR_FRESH_SECONDS = 3600
+# service-monitor runs as scheduled passes: hourly at the sparsest, and one
+# pass can spend up to its 4h pass_timeout on a fix before the next starts.
+# Its last_poll_at is written as a pass starts, so allow both before treating
+# it as gone.
+SUPERVISOR_FRESH_SECONDS = 5 * 3600
 # A draft is about to be posted publicly, and a leak cannot be taken back,
 # while a false alarm costs one more draft (three at most) or a human glance.
 # So "more likely than not" already sends a draft back. Smoke tests put
