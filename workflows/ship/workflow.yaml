@@ -18,8 +18,9 @@
 #     ↓                │      genuine open questions
 #   ask_questions ─────┘      the whole set in one step (back / skip / abort)
 #     ↓
-#   plan_approval             approve / revise / stop (human gate)
-#     ↓
+#   plan_approval             approve / revise / stop (human gate); skipped
+#     ↓                       when the planner never raised a question
+#                             (see `auto_approve_plan`)
 #   coder_route (set)         is the coder model picker on?
 #     ↓  ↘ coder_complexity   [decision] how complex is the approved plan?
 #     ↓      ↓
@@ -167,6 +168,11 @@
 #     conductor run workflows/ship/workflow.yaml --input issue=123 \
 #       --input ask_questions=false
 #
+#   A plan the planner raised no questions about is approved automatically.
+#   To read every plan before implementation starts:
+#     conductor run workflows/ship/workflow.yaml --input issue=123 \
+#       --input auto_approve_plan=false
+#
 #   Fully unattended — no gates at all, merges without asking:
 #     conductor run workflows/ship/workflow.yaml --input issue=123 \
 #       --input autopilot=true
@@ -197,8 +203,8 @@
 
 workflow:
   name: ship
-  description: Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a one-question-at-a-time human gate, implements unattended, opens a draft PR, resolves merge conflicts with the base automatically before the review and again before CI, reviews it and applies the findings in a separate step, then publishes, fixes failed CI automatically, and merges behind a human gate with full branch and worktree cleanup. Conflicts and CI failures that survive their automatic rounds pause for a human, and `autopilot` bypasses every gate for a run you do not sit with
-  version: "1.1.0"
+  description: Takes an existing GitHub issue to a merged pull request — cuts a worktree, plans with a one-question-at-a-time human gate (approving the plan automatically when the planner had no questions), implements unattended, opens a draft PR, resolves merge conflicts with the base automatically before the review and again before CI, reviews it and applies the findings in a separate step, then publishes, fixes failed CI automatically, and merges behind a human gate with full branch and worktree cleanup. Conflicts and CI failures that survive their automatic rounds pause for a human, and `autopilot` bypasses every gate for a run you do not sit with
+  version: "1.2.0"
   entry_point: bootstrap
 
   runtime:
@@ -220,6 +226,12 @@ workflow:
       required: false
       default: true
       description: "Put the planner's open questions to you one at a time before implementation starts. Set false to go straight to plan approval. Ignored when `autopilot` is true."
+
+    auto_approve_plan:
+      type: boolean
+      required: false
+      default: true
+      description: "Skip plan approval and start implementing when the planner's first pass raised no open questions. Any question, answered or skipped, still ends at plan approval, as does every plan when `ask_questions` is false. Set false to approve every plan yourself. Ignored when `autopilot` is true."
 
     autopilot:
       type: boolean
@@ -592,6 +604,7 @@ agents:
       - issue_resolver.output.issue_url
       - issue_resolver.output.notes?
       - workflow.input.ask_questions
+      - workflow.input.auto_approve_plan
       - workflow.input.autopilot
       - worktree_verify.output.worktree_path
       - worktree_verify.output.branch
@@ -703,6 +716,12 @@ agents:
 
          An empty list is the correct answer when nothing genuinely needs
          deciding. Do not manufacture questions to look thorough.
+         {% if workflow.input.auto_approve_plan and planner is not defined %}
+
+         An empty list also means nobody reads this plan before it is
+         implemented: it goes straight to the coder. So a real ambiguity you
+         would want a human to settle belongs here, not in Risks.
+         {% endif %}
          {% else %}
          The human has turned off the question gate, so return an empty
          `open_questions` list. Where you would have asked, state the
@@ -735,6 +754,10 @@ agents:
         when: "{{ workflow.input.ask_questions and not workflow.input.autopilot and (output.open_questions | length) > 0 and ask_questions is not defined }}"
       - to: coder_route
         when: "{{ workflow.input.autopilot }}"
+      # Auto-approve only a first-pass plan with no questions: once a human has
+      # answered questions or asked for a revision, they see the result.
+      - to: coder_route
+        when: "{{ workflow.input.ask_questions and workflow.input.auto_approve_plan and (output.open_questions | length) == 0 and ask_questions is not defined and plan_approval is not defined }}"
       - to: plan_approval
 
   - name: ask_questions
@@ -812,9 +835,10 @@ agents:
 
   - name: coder_route
     description: Decides whether the coder model picker runs — it needs a decision model and a light model that differs from coder_model
-    # Reached only from planner (autopilot) and plan_approval, both before the
-    # first coder round; later coder rounds route to coder directly, so the
-    # model picked below is never re-picked mid-run.
+    # Reached only from planner (autopilot or an auto-approved plan) and
+    # plan_approval, all before the first coder round; later coder rounds
+    # route to coder directly, so the model picked below is never re-picked
+    # mid-run.
     type: set
     input:
       - workflow.input.decision_model

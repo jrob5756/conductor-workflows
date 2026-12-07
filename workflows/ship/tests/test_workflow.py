@@ -300,6 +300,27 @@ class CiTriageRoutingTests(unittest.TestCase):
         self.assertEqual(self.simulate(5, True)[0], ["rerun", "fix", "rerun", "fix", "rerun"])
 
 
+class PlanApprovalRoutingTests(unittest.TestCase):
+    def route(self, questions=(), ask=True, auto=True, asked=False, revised=False):
+        context = {"output": {"open_questions": list(questions)}, "workflow": {"input": {
+            "ask_questions": ask, "auto_approve_plan": auto, "autopilot": False}}}
+        if asked:
+            context["ask_questions"] = {"output": {"transcript": "Q: A"}}
+        if revised:
+            context["plan_approval"] = {"output": {"selected": "revise"}}
+        return route_in("planner", context.pop("output"), context)
+
+    def test_a_first_pass_plan_without_questions_is_approved_automatically(self):
+        self.assertEqual(self.route(), "coder_route")
+        self.assertEqual(AGENTS["planner"]["routes"][-1], {"to": "plan_approval"})
+
+    def test_a_human_still_approves_every_other_plan(self):
+        for case in ({"auto": False}, {"ask": False}, {"asked": True}, {"revised": True}):
+            with self.subTest(**case):
+                self.assertEqual(self.route(**case), "plan_approval")
+        self.assertEqual(self.route([{"question": "Q"}]), "ask_questions")
+
+
 class CoderPickTests(unittest.TestCase):
     def pick(self, inputs=None, complexity=None, ran=True):
         inputs = {**INPUTS, **(inputs or {})}
