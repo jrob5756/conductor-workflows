@@ -1,27 +1,30 @@
 # Run Monitor Workflow
 #
-# Watches local Conductor runs in the background and turns real problems into
-# generic, privacy-safe GitHub issues. Detection is all script and costs no
-# tokens; an agent is woken only when a problem nobody has analyzed yet
-# appears, and a human approves every issue before it is filed.
+# Watches local Conductor runs and turns real problems into generic,
+# privacy-safe GitHub issues. Detection is all script and costs no tokens; an
+# agent is woken only when a problem nobody has analyzed yet appears, and a
+# human approves every issue before it is filed.
 #
-# Flow:
+# Each run is one pass. conductor-service runs a pass on the schedule set in
+# service.yaml (see "Scheduled monitors" in Conductor's docs/service.md).
+#
+# Flow (one pass):
 #
 #   bootstrap (script)        validate inputs, check gh, find the installed
 #     ↓                       engine and this registry's public workflows
-#   poll (script) ←─────────┐ wait for the next scheduled poll, scan event logs:
-#     │                     │   finished runs: failed steps, MCP failures,
-#     │                     │   schema repairs, possible loops, tool loops,
-#     │                     │   cost outliers, engine tracebacks
-#     │                     │   live runs: stalls and tool loops
-#     │                     │   dead runs: crashes
-#     │                     │ fingerprint each problem; recurrences only bump
-#     │                     │ a counter, new problems join the queue. Cases
-#     │                     │ whose run-issue run ended without a decision
-#     │                     │ are queued again (once), and so are cases a
-#     │                     │ supervisor judged engine bugs (see README).
-#     ├── nothing to hand off ┘
-#     ├── 5 consecutive errors ──→ poll_failed
+#   poll (script)             scan event logs:
+#     │                         finished runs: failed steps, MCP failures,
+#     │                         schema repairs, possible loops, tool loops,
+#     │                         cost outliers, engine tracebacks
+#     │                         live runs: stalls and tool loops
+#     │                         dead runs: crashes
+#     │                       fingerprint each problem; recurrences only bump
+#     │                       a counter, new problems join the queue. Cases
+#     │                       whose run-issue run ended without a decision
+#     │                       are queued again (once), and so are cases a
+#     │                       supervisor judged engine bugs (see README).
+#     ├── nothing to hand off ──→ $end
+#     ├── scan failed ──────────→ poll_failed (the service retries the pass)
 #     ↓ queued, below max_open_issues
 #   pick (script)             for each queued problem:
 #     │                         already filed on GitHub (by fingerprint)?
@@ -30,13 +33,13 @@
 #     ↓
 #   classify (decision step)  a Copilot decision model reads each bundle,
 #     ↓                       in parallel, with no chat session
-#   dispatch (script) ──────┘ sure it is environment or noise? close it
+#   dispatch (script) ──→ $end  sure it is environment or noise? close it
 #                               without a token; else launch a detached
 #                               run-issue run (issue.yaml: analyst → leak
 #                               check → human gate → file), which waits at
-#                               its own gate while this monitor keeps
-#                               polling; past max_open_issues, back to the
-#                               queue
+#                               its own gate after this pass ends; past
+#                               max_open_issues, back to the queue for a
+#                               later pass
 #
 # Privacy
 #   This repository and both issue targets are public, so two script layers
@@ -73,32 +76,37 @@
 #   fingerprint, so later runs find it and never file it twice; the analyst
 #   also searches for an existing issue and comments there instead.
 #
-# Persistence & iteration limits
+# Persistence
 #   State lives outside any checkout at ~/.conductor/run-monitor/state.json:
 #   runs already read, every fingerprint with its status (queued, analyzing
 #   in a run-issue run, filed, dismissed, skipped, muted, blocked), the queue,
 #   and per-step cost
 #   baselines. Case files (the redacted bundle; the removed values, deleted
 #   once the case closes) sit beside it under cases/, readable only by you.
-#   poll waits for the next scheduled time itself, so each idle cycle is one
-#   iteration (~5 days at the default schedule) before Conductor's iteration
-#   gate lets you extend the run. Overnight it sleeps in one step (waking once
-#   a day without polling if the next scheduled time is further away).
-#   Restarting resumes from the saved state; run-issue runs carry on
+#   Every pass starts from the saved state; run-issue runs carry on
 #   independently and close their cases in the same state file.
 #
 # Requirements
-#   `gh` signed in, and Conductor 0.1.49 or later run with
+#   `gh` signed in, and Conductor 0.1.51 or later (the service's `schedule`
+#   needs the `service` extra) run with
 #   COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API for the decision step
 #   (without it every case goes to run-issue).
 #
 # Usage:
 #
-#     conductor run run-monitor --web-bg
-#     conductor run workflows/run-monitor/workflow.yaml --input schedule=10m
+#   Under conductor-service (~/.conductor/service.yaml):
+#
+#     conductor-run-monitor:
+#       workflow: run-monitor@public
+#       env: { COPILOT_CLI_ENABLED_FEATURE_FLAGS: DECISIONS_API }
+#       schedule: "*/15 7-22 * * *"
+#
+#   One pass by hand:
+#
+#     conductor run run-monitor
 #     conductor run workflows/run-monitor/workflow.yaml --input dry_run=true
 #
-#   The first run baselines existing runs, so only runs that finish from then
+#   The first pass baselines existing runs, so only runs that finish from then
 #   on are analyzed. Pass catch_up=true to analyze them too, or dry_run=true
 #   to list what every existing run would raise without queuing anything.
 
@@ -112,11 +120,6 @@ workflow:
     provider: copilot
 
   input:
-    schedule:
-      type: string
-      required: false
-      default: "*/15 7-22 * * *"
-      description: When to scan Conductor runs. A duration ("10m", at most "24h") scans that long after the previous scan; cron expressions in local time ("*/15 7-22 * * *"), several joined with ";", scan at those times and sleep in between.
     stall_after:
       type: string
       required: false
@@ -196,12 +199,7 @@ workflow:
       type: boolean
       required: false
       default: false
-      description: Delete the saved state and case files at startup (the next poll baselines again unless catch_up is true).
-    max_polls:
-      type: number
-      required: false
-      default: 0
-      description: Stop after this many polls once the queue is empty (0 runs until stopped).
+      description: Delete the saved state and case files at startup (this pass baselines again unless catch_up is true).
     dry_run:
       type: boolean
       required: false
@@ -211,8 +209,9 @@ workflow:
   context:
     mode: explicit
 
+  # One pass: bootstrap, poll, pick, classify, dispatch.
   limits:
-    max_iterations: 500
+    max_iterations: 20
 
 agents:
   - name: bootstrap
@@ -221,7 +220,6 @@ agents:
     command: python3
     timeout: 180
     input:
-      - workflow.input.schedule
       - workflow.input.stall_after
       - workflow.input.loop_threshold
       - workflow.input.cost_outlier_factor
@@ -233,7 +231,6 @@ agents:
       - workflow.input.log_dir
       - workflow.input.state_file
       - workflow.input.reset_state
-      - workflow.input.max_polls
       - workflow.input.max_open_issues
       - workflow.input.issue_workflow
       - workflow.input.dry_run
@@ -242,7 +239,6 @@ agents:
       - "{{ workflow.dir }}"
     stdin: |
       {{ {
-        "schedule": workflow.input.schedule,
         "stall_after": workflow.input.stall_after,
         "loop_threshold": workflow.input.loop_threshold,
         "cost_outlier_factor": workflow.input.cost_outlier_factor,
@@ -254,7 +250,6 @@ agents:
         "log_dir": workflow.input.log_dir,
         "state_file": workflow.input.state_file,
         "reset_state": workflow.input.reset_state,
-        "max_polls": workflow.input.max_polls,
         "max_open_issues": workflow.input.max_open_issues,
         "issue_workflow": workflow.input.issue_workflow,
         "dry_run": workflow.input.dry_run
@@ -272,11 +267,10 @@ agents:
     reason: "{{ bootstrap.output.error }}"
 
   - name: poll
-    description: Waits for the next scheduled poll, scans Conductor event logs for problems, and queues each new fingerprint
+    description: Scans Conductor event logs for problems and queues each new fingerprint
     type: script
     command: python3
-    # Covers the in-script wait (at most 24h) plus the scan.
-    timeout: 87000
+    timeout: 1800
     input:
       - bootstrap.output
       - workflow.input.catch_up
@@ -285,37 +279,32 @@ agents:
       - "{{ workflow.dir }}/scripts/poll.py"
     stdin: |
       {{ {
-        "session_id": bootstrap.output.session_id,
         "log_dir": bootstrap.output.log_dir,
         "state_file": bootstrap.output.state_file,
         "engine_dir": bootstrap.output.engine_dir,
-        "schedule": bootstrap.output.schedule,
         "stall_after_seconds": bootstrap.output.stall_after_seconds,
         "loop_threshold": bootstrap.output.loop_threshold,
         "cost_outlier_factor": bootstrap.output.cost_outlier_factor,
         "min_outlier_cost": bootstrap.output.min_outlier_cost,
         "baseline_samples": bootstrap.output.baseline_samples,
         "ignore_workflows": bootstrap.output.ignore_workflows,
-        "max_polls": bootstrap.output.max_polls,
         "max_open_issues": bootstrap.output.max_open_issues,
         "catch_up": workflow.input.catch_up,
         "dry_run": workflow.input.dry_run
       } | tojson }}
     routes:
       - to: poll_failed
-        when: "{{ not output.ok and (output.consecutive_errors | default(5)) >= 5 }}"
+        when: "{{ not output.ok }}"
       - to: pick
-        when: "{{ output.ok and (output.dispatch_ready | default(false)) }}"
+        when: "{{ output.dispatch_ready | default(false) }}"
       - to: $end
-        when: "{{ output.should_stop | default(false) }}"
-      - to: poll
 
   - name: poll_failed
     type: terminate
     status: failed
     input:
       - poll.output.error
-    reason: "Run monitor stopped after repeated scan failures: {{ poll.output.error }}"
+    reason: "Run monitor scan failed: {{ poll.output.error }}"
 
   - name: pick
     description: Takes the queued problems, closes ones already filed and builds each one's redacted evidence bundle
@@ -347,7 +336,7 @@ agents:
       - to: dispatch
 
   - name: dispatch
-    description: Closes the cases a decision model is sure are not bugs and hands the rest to detached run-issue runs, so polling never waits on a gate
+    description: Closes the cases a decision model is sure are not bugs and hands the rest to detached run-issue runs, so the pass never waits on a gate
     type: script
     command: python3
     timeout: 1800
@@ -378,7 +367,7 @@ agents:
         "answers": (classify.outputs if (pick.output.triage | default([]) | length) > 0 else {})
       } | tojson }}
     routes:
-      - to: poll
+      - to: $end
 
 for_each:
   - name: classify
@@ -408,6 +397,5 @@ for_each:
 
 output:
   state_file: "{{ bootstrap.output.state_file }}"
-  polls_completed: "{% if poll is defined and poll.output %}{{ poll.output.session_polls }}{% else %}0{% endif %}"
   last_summary: "{% if poll is defined and poll.output %}{{ poll.output.summary }}{% else %}{{ bootstrap.output.summary }}{% endif %}"
   findings: "{% if poll is defined and poll.output %}{{ poll.output.new_findings | tojson }}{% else %}[]{% endif %}"

@@ -21,7 +21,6 @@ except ImportError:  # pragma: no cover - Windows fallback
 STATE_VERSION = 1
 MAX_SEEN_RUNS = 2000
 MAX_HISTORY = 200
-MAX_CONSECUTIVE_ERRORS = 5
 
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)([smhd])", re.IGNORECASE)
@@ -104,8 +103,6 @@ def empty_state() -> dict:
     return {
         "version": STATE_VERSION,
         "initialized_at": "",
-        "session_polls": 0,
-        "last_poll_session_id": "",
         "last_poll_at": "",
         "consecutive_errors": 0,
         # Event-log file name -> {"finished": bool, "flagged": [occurrence keys], "seen_at": iso}

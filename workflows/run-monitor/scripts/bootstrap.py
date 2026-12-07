@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import time
-import uuid
 
 from common import (
     default_log_dir,
@@ -20,7 +19,6 @@ from common import (
     parse_duration_seconds,
     read_stdin_json,
 )
-from schedule import parse_schedule
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 
@@ -135,13 +133,11 @@ def main(argv: list[str]) -> None:
     try:
         workflow_dir = argv[0] if argv else ""
         cfg = read_stdin_json()
-        schedule = parse_schedule(cfg.get("schedule") or "*/15 7-22 * * *")
         stall_after = parse_duration_seconds(cfg.get("stall_after", "45m"))
         loop_threshold = non_negative(cfg.get("loop_threshold", 8), "loop_threshold")
         cost_factor = non_negative(cfg.get("cost_outlier_factor", 3), "cost_outlier_factor", integer=False)
         min_cost = non_negative(cfg.get("min_outlier_cost", 1), "min_outlier_cost", integer=False)
         baseline_samples = non_negative(cfg.get("baseline_samples", 5), "baseline_samples")
-        max_polls = non_negative(cfg.get("max_polls", 0), "max_polls")
         max_open_issues = non_negative(cfg.get("max_open_issues", 3), "max_open_issues")
         ignore = cfg.get("ignore_workflows") or []
         if not isinstance(ignore, list) or not all(isinstance(x, str) for x in ignore):
@@ -190,7 +186,6 @@ def main(argv: list[str]) -> None:
         emit({
             "ok": True,
             "error": "",
-            "session_id": uuid.uuid4().hex[:12],
             "log_dir": str(log_dir),
             "state_file": str(state_file),
             "engine_dir": engine,
@@ -199,13 +194,11 @@ def main(argv: list[str]) -> None:
             "public_workflows": public,
             "engine_repo": repos["engine_repo"],
             "workflows_repo": repos["workflows_repo"],
-            "schedule": schedule.text,
             "stall_after_seconds": stall_after,
             "loop_threshold": loop_threshold,
             "cost_outlier_factor": cost_factor,
             "min_outlier_cost": min_cost,
             "baseline_samples": baseline_samples,
-            "max_polls": max_polls,
             "max_open_issues": max_open_issues,
             "issue_workflow": resolve_issue_workflow(str(cfg.get("issue_workflow") or ""), workflow_dir),
             "ignore_workflows": ignore,

@@ -32,16 +32,15 @@ class MonitorRoutingTests(Routing, unittest.TestCase):
     def setUpClass(cls):
         cls.document, cls.agents = load("workflow.yaml")
 
-    def test_poll_hands_off_queued_problems_before_stopping(self):
-        self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": True, "should_stop": True}), "pick")
-        self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": False, "should_stop": True}), "$end")
-        self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": False, "should_stop": False}), "poll")
-        self.assertEqual(self.route("poll", {"ok": False, "consecutive_errors": 1}), "poll")
-        self.assertEqual(self.route("poll", {"ok": False, "consecutive_errors": 5}), "poll_failed")
+    def test_a_pass_hands_off_queued_problems_then_ends(self):
+        self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": True}), "pick")
+        self.assertEqual(self.route("poll", {"ok": True, "dispatch_ready": False}), "$end")
+        self.assertEqual(self.route("poll", {"ok": False, "consecutive_errors": 1}), "poll_failed")
+        self.assertEqual(self.agents["poll_failed"]["status"], "failed")
 
     def test_the_monitor_never_waits_on_a_model_or_a_human(self):
         self.assertEqual({a.get("type") for a in self.agents.values()}, {"script", "terminate"})
-        self.assertEqual(self.agents["dispatch"]["routes"], [{"to": "poll"}])
+        self.assertEqual(self.agents["dispatch"]["routes"], [{"to": "$end"}])
         classify = {group["name"]: group for group in self.document["for_each"]}["classify"]
         self.assertEqual(classify["agent"]["type"], "decision", "sessionless, about a second per case")
         self.assertLessEqual(classify["agent"]["timeout_ms"], 30000)
@@ -55,10 +54,16 @@ class MonitorRoutingTests(Routing, unittest.TestCase):
         self.assertEqual(render.render(pick={"output": {"triage": []}}, classify=stale), "{}")
         self.assertIn("old", render.render(pick={"output": {"triage": [{"fp": "old"}]}}, classify=stale))
 
-    def test_poll_waits_in_script_so_idle_cycles_cost_one_iteration(self):
+    def test_each_run_is_one_pass_scheduled_by_the_service(self):
+        """conductor-service schedules passes, so nothing loops back or waits."""
         self.assertNotIn("wait", {agent.get("type") for agent in self.agents.values()})
-        self.assertGreater(self.agents["poll"]["timeout"], 86400)
-
+        loops = [(a["name"], r["to"]) for a in self.agents.values() for r in a.get("routes", [])
+                 if r["to"] in ("bootstrap", "poll")]
+        self.assertEqual(loops, [("bootstrap", "poll")])
+        self.assertLess(self.agents["poll"]["timeout"], 3600)
+        self.assertNotIn("schedule", self.document["workflow"]["input"])
+        self.assertNotIn("max_polls", self.document["workflow"]["input"])
+        self.assertLessEqual(self.document["workflow"]["limits"]["max_iterations"], 20)
 
 class IssueRoutingTests(Routing, unittest.TestCase):
     @classmethod

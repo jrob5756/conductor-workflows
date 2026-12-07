@@ -280,27 +280,39 @@ class IssueRunTests(unittest.TestCase):
         self.assertTrue(result["ok"])
 
 
-class ScheduleWaitTests(unittest.TestCase):
-    def test_wakes_without_scanning_when_the_next_scheduled_poll_is_days_away(self):
-        from datetime import datetime
+class PassTests(unittest.TestCase):
+    def run_main(self, cfg):
         import contextlib
         import io
 
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(cfg))), \
+                mock.patch.object(poll.time, "sleep", side_effect=AssertionError("slept")), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            poll.main()
+        return json.loads(out.getvalue())
+
+    def test_a_pass_scans_at_once_without_waiting(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
             state = empty_state()
-            state.update(last_poll_at=poll.to_iso(poll.utc_now()), last_poll_session_id="s1")
+            state.update(initialized_at="2026-01-01T00:00:00Z", last_poll_at=poll.to_iso(poll.utc_now()))
             poll.save_state(state_path, state)
-            # Midnight three weekdays from now is always more than a day away.
-            weekday = ((datetime.now().weekday() + 1) % 7 + 3) % 7
-            cfg = {"session_id": "s1", "state_file": str(state_path), "schedule": f"0 0 * * {weekday}"}
-            out = io.StringIO()
-            with mock.patch("sys.stdin", io.StringIO(json.dumps(cfg))), \
-                    mock.patch.object(poll.time, "sleep") as sleep, \
-                    mock.patch.object(poll, "scan", side_effect=AssertionError("scanned")), \
-                    contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
-                poll.main()
-        sleep.assert_called_once_with(86400.0)
-        result = json.loads(out.getvalue())
+            with mock.patch.object(poll, "scan", return_value=[]) as scan, \
+                    mock.patch.object(poll, "supervisor_state", return_value={}):
+                result = self.run_main({"state_file": str(state_path), "log_dir": tmp})
+            scan.assert_called_once()
         self.assertTrue(result["ok"])
-        self.assertFalse(result["should_stop"] or result["dispatch_ready"])
+        self.assertFalse(result["dispatch_ready"])
+        self.assertNotIn("should_stop", result)
+
+    def test_a_failed_scan_fails_the_pass_and_counts_the_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            poll.save_state(state_path, empty_state())
+            with mock.patch.object(poll, "scan", side_effect=OSError("disk")):
+                result = self.run_main({"state_file": str(state_path), "log_dir": tmp})
+                saved = poll.load_state(state_path)
+        self.assertFalse(result["ok"])
+        self.assertIn("disk", result["error"])
+        self.assertEqual(saved["consecutive_errors"], 1)

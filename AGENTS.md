@@ -17,7 +17,7 @@ This is the public workflow registry for [Conductor](https://github.com/microsof
 - Workflow files live under `workflows/` and are referenced from `index.yaml`.
 - Keep `README.md` in sync with `index.yaml` when adding, removing, or renaming workflows.
 - Use lowercase, hyphen-separated names for workflow ids (e.g., `sdd-design`).
-- Long-running monitor workflows end in `-monitor` (e.g., `run-monitor`), and so does their folder.
+- Background workflows (monitors) do one pass per run and end; conductor-service schedules them with `schedule:` in `~/.conductor/service.yaml`. They never loop or sleep in a step. Name them for what they do; a `-monitor` suffix is no longer required.
 - Prefer YAML over JSON for workflow definitions.
 - A workflow's files must not read or import anything outside its own directory. A registry fetch downloads only that directory, so a script importing from a sibling workflow works from a clone and fails once installed. Copy shared code in, with a test that fails when the copy drifts (see `workflows/ship/tests/test_pr_review_copies.py`). Sub-workflows referenced by relative path are the exception: Conductor fetches those on demand.
 
@@ -28,7 +28,7 @@ This is the public workflow registry for [Conductor](https://github.com/microsof
 - The plugin/skill pair determines the invocation: `plugins/workflows/skills/ship` is invoked as `/workflows:ship`.
 - **Skills must not bundle copies of workflow YAML.** Resolve workflows through the Conductor registry (the `conductor` MCP server's workflow tools, or `conductor run <id>@<registry>`) so a skill and its workflow cannot drift apart.
 - Workflow skills are manual only: set `disable-model-invocation: true` in their frontmatter.
-- Monitor workflows get no skill; they run in the background under conductor-service (`~/.conductor/service.yaml`).
+- Monitor workflows get no skill; conductor-service runs them on a schedule (`~/.conductor/service.yaml`).
 - A skill that wraps a workflow must never answer the user's request itself when the workflow fails — the orchestration is the point, so it reports the error and stops.
 
 ## Validating changes

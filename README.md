@@ -70,12 +70,12 @@ Conductor's environment; without it every epic uses `coder_model`.
 
 ### Run monitor behavior
 
-`run-monitor` watches the Conductor runs on your machine (typically with
-`--web-bg` or under conductor-service) and turns real problems into GitHub
+`run-monitor` watches the Conductor runs on your machine, one pass per run on
+the schedule conductor-service gives it, and turns real problems into GitHub
 issues. Detection is deterministic Python and costs no tokens. An agent runs
 only for a problem nobody has analyzed yet, in a separate `run-issue` run, and
-you approve every issue before it is filed. The monitor itself never waits on a
-model or a gate, so it keeps watching while a draft waits for you.
+you approve every issue before it is filed. A pass never waits on a model or a
+gate, so later passes keep watching while a draft waits for you.
 
 - **What it detects**: in finished runs, a step that failed the run, MCP
   failures, structured output the engine had to repair, iteration limits the
@@ -136,12 +136,13 @@ model or a gate, so it keeps watching while a draft waits for you.
   a run the supervisor judged an engine bug (its `handoffs`) skips the
   decision model, is never handed back, and is reopened once if it was
   already closed without filing it or asking you.
-- **Schedule**: `schedule` takes a duration (`10m`, polled that long after the
-  previous scan) or cron expressions in local time, several joined with `;`.
-  The default `*/15 7-22 * * *` scans every 15 minutes from 07:00 to 22:59 and
-  sleeps overnight. A scheduled time missed while the monitor was down is
-  scanned as soon as it restarts.
-- **Startup baseline & state**: the first run baselines existing runs, so only
+- **Schedule**: each run is one pass. Under conductor-service, set
+  `schedule` on the monitor in `~/.conductor/service.yaml` (a duration such as
+  `10m`, or `;`-separated cron expressions in local time) and the service runs
+  a pass at each occurrence; see "Scheduled monitors" in Conductor's
+  `docs/service.md`. `*/15 7-22 * * *` scans every 15 minutes from 07:00 to
+  22:59. A failed scan fails the pass, and the service retries it.
+- **Startup baseline & state**: the first pass baselines existing runs, so only
   runs that finish later are analyzed (`catch_up=true` analyzes them too).
   State persists at `~/.conductor/run-monitor/state.json` (override with
   `state_file`, reset with `reset_state=true`), with case files beside it,
@@ -149,8 +150,8 @@ model or a gate, so it keeps watching while a draft waits for you.
   what it would raise, without queuing or saving anything.
 
 ```bash
-conductor run run-monitor@public --web-bg
-conductor run run-monitor@public --web-bg --input schedule='*/10 8-18 * * 1-5' --input stall_after=1h
+conductor run run-monitor@public                      # one pass
+conductor run run-monitor@public --input stall_after=1h
 conductor run run-monitor@public --input dry_run=true
 ```
 

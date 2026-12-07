@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""One monitor cycle: wait out the poll interval, scan Conductor runs, queue new problems.
+"""One monitor pass: scan Conductor runs and queue new problems.
 
-Token-free. Finished runs are read once; live runs are re-read every cycle
-for stalls and tool loops. Each problem is fingerprinted so a recurrence
-bumps a counter instead of reaching the analyst again.
+conductor-service schedules the passes. Token-free. Finished runs are read
+once; live runs are re-read every pass for stalls and tool loops. Each
+problem is fingerprinted so a recurrence bumps a counter instead of reaching
+the analyst again.
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ from pathlib import Path
 import time
 
 from common import (
-    MAX_CONSECUTIVE_ERRORS,
     emit,
     load_state,
     parse_iso,
@@ -28,7 +28,6 @@ from common import (
     to_iso,
     utc_now,
 )
-from schedule import parse_schedule
 from detect import (
     RunLog,
     detect_crash,
@@ -152,14 +151,14 @@ def scan(state: dict, cfg: dict, *, now: float, baseline_only: bool) -> list[dic
     return found
 
 
-def summarize(found: list[dict], queued: int, polls: int, waiting: int) -> str:
+def summarize(found: list[dict], queued: int, waiting: int) -> str:
     if not found:
-        return f"Poll #{polls}: no new problems; {waiting} case(s) queued."
+        return f"No new problems; {waiting} case(s) queued."
     kinds: dict[str, int] = {}
     for occ in found:
         kinds[occ["kind"]] = kinds.get(occ["kind"], 0) + 1
     detail = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items()))
-    return f"Poll #{polls}: {len(found)} new occurrence(s) ({detail}); {queued} newly queued, {waiting} waiting."
+    return f"{len(found)} new occurrence(s) ({detail}); {queued} newly queued, {waiting} waiting."
 
 
 def reconcile_issue_runs(state: dict, now, alive=run_alive) -> tuple[int, list[str]]:
@@ -225,41 +224,18 @@ def health(queued: int) -> dict:
 
 
 def main() -> None:
+    """One scan per run: conductor-service decides when a pass runs."""
     cfg = read_stdin_json()
     state_path = Path(str(cfg.get("state_file") or ""))
-    session_id = str(cfg.get("session_id") or "")
     dry_run = bool(cfg.get("dry_run"))
-    max_polls = int(cfg.get("max_polls") or 0)
-
-    with state_lock(state_path):
-        state = load_state(state_path)
-        new_session = state.get("last_poll_session_id") != session_id
-        if new_session:
-            state["session_polls"] = 0
-        if not dry_run:
-            save_state(state_path, state)
-
-    if max_polls and state["session_polls"] >= max_polls and not state["queue"]:
-        emit({"ok": True, "should_stop": True, "queued": 0, "new_findings": [],
-              "session_polls": state["session_polls"], "consecutive_errors": 0,
-              "summary": f"Stopped after {state['session_polls']} poll(s)."})
-
-    schedule = parse_schedule(cfg.get("schedule") or "*/15 7-22 * * *")
-    delay, due = schedule.wait(parse_iso(state.get("last_poll_at")), utc_now(), same_session=not new_session)
-    if delay > 0:
-        time.sleep(delay)
-    if not due:
-        emit({"ok": True, "should_stop": False, "queued": len(state["queue"]), "new_findings": [],
-              "session_polls": state["session_polls"], "dispatch_ready": False, "consecutive_errors": 0,
-              "summary": "No scheduled poll in the last 24 hours; waiting for the next one."})
 
     try:
         with state_lock(state_path):
-            state = load_state(state_path) if not dry_run else state
+            state = load_state(state_path)
             # A dry run persists nothing, so it inspects existing runs rather than baselining them.
             baseline_only = not state["initialized_at"] and not cfg.get("catch_up") and not dry_run
             found = scan(state, cfg, now=time.time(), baseline_only=baseline_only)
-            # run-issue runs outlive this monitor's session, so they are checked on every poll.
+            # run-issue runs outlive the pass that launched them, so they are checked on every pass.
             open_runs, lost = reconcile_issue_runs(state, utc_now()) if not dry_run else (0, [])
             now_iso = to_iso(utc_now())
             queued, findings = 0, []
@@ -271,28 +247,23 @@ def main() -> None:
                                  "status": state["signatures"][fp]["status"]})
             handed = adopt_handoffs(state, supervisor_state().get("handoffs") or {}, utc_now()) if not dry_run else []
             state["initialized_at"] = state["initialized_at"] or now_iso
-            state["session_polls"] = int(state["session_polls"]) + 1
-            state["last_poll_session_id"] = session_id
             state["last_poll_at"] = now_iso
             state["consecutive_errors"] = 0
             if not dry_run:
                 save_state(state_path, state)
-        polls = state["session_polls"]
-        summary = summarize(found, queued, polls, len(state["queue"]))
+        summary = summarize(found, queued, len(state["queue"]))
         if open_runs:
             summary += f" {open_runs} run-issue run(s) open."
         if lost or handed:
             summary += " " + "; ".join(lost + handed) + "."
         if baseline_only:
-            summary = f"Poll #{polls}: baselined existing runs; only runs from now on are analyzed."
+            summary = "Baselined existing runs; only runs from now on are analyzed."
         if dry_run:
             summary = "[dry-run] " + summary + " Nothing was queued."
         emit({
             "ok": True,
-            "should_stop": dry_run or (bool(max_polls) and polls >= max_polls and not state["queue"]),
             "queued": 0 if dry_run else len(state["queue"]),
             "new_findings": findings,
-            "session_polls": polls,
             "open_issues": open_runs,
             "dispatch_ready": not dry_run and bool(state["queue"])
                               and (not int(cfg.get("max_open_issues") or 0) or open_runs < int(cfg["max_open_issues"])),
@@ -300,18 +271,16 @@ def main() -> None:
             "health": health(len(state["queue"])),
             "summary": summary,
         })
-    except Exception as exc:  # noqa: BLE001 - every failure is reported and counted
+    except Exception as exc:  # noqa: BLE001 - every failure is reported, and fails the pass
         with state_lock(state_path):
             state = load_state(state_path)
             errors = int(state.get("consecutive_errors") or 0) + 1
             state["consecutive_errors"] = errors
-            state["last_poll_session_id"] = session_id
             state["last_poll_at"] = to_iso(utc_now())
             save_state(state_path, state)
-        emit({"ok": False, "should_stop": False, "queued": 0, "new_findings": [],
-              "session_polls": int(state.get("session_polls") or 0), "consecutive_errors": errors,
+        emit({"ok": False, "queued": 0, "new_findings": [], "consecutive_errors": errors,
               "error": f"{type(exc).__name__}: {exc}",
-              "summary": f"Poll failed ({errors}/{MAX_CONSECUTIVE_ERRORS}): {exc}"})
+              "summary": f"Scan failed ({errors} in a row): {exc}"})
 
 
 if __name__ == "__main__":
