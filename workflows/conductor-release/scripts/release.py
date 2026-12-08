@@ -277,21 +277,44 @@ def state(repo_arg: str, requested: str, force: str) -> dict:
         raise ReleaseError(f"Tag {tag} already exists on origin.")
     if run(["gh", "release", "view", tag, "-R", NAME_WITH_OWNER, "--json", "tagName"])[0] == 0:
         raise ReleaseError(f"GitHub Release {tag} already exists.")
-    if run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root)[0] == 0:
-        raise ReleaseError(f"Local branch {branch} already exists; inspect it and delete it to retry.")
     if must(["git", "ls-remote", "--heads", "origin", branch], cwd=root):
         raise ReleaseError(f"Branch {branch} already exists on origin; inspect it and delete it to retry.")
-    if os.path.exists(worktree):
-        raise ReleaseError(f"{worktree} already exists; inspect it and remove it to retry.")
+    # A local branch or worktree for this version without a pushed branch, PR
+    # or tag is what a failed pass left behind; prepare() starts it over.
     return {**common, "nothing_to_release": False, "reason": "", "version": version, "tag": tag,
             "branch": branch, "worktree_path": worktree}
 
 
+def discard_unpushed(st: dict) -> list[str]:
+    """Drop the worktree and branch an earlier pass left before pushing anything.
+
+    state() has checked that neither the branch, a release PR nor the tag
+    reached origin, so they hold only release prep this pass regenerates. A
+    path that is not a worktree of the repository is never deleted.
+    """
+    root, wt, branch, notes = st["repo_root"], st["worktree_path"], st["branch"], []
+    if os.path.exists(wt):
+        rc, _, err = run(["git", "worktree", "remove", "--force", wt], cwd=root)
+        if rc != 0:
+            raise ReleaseError(f"{wt} already exists and is not a removable worktree ({err}); "
+                               "inspect it and remove it to retry.")
+        notes.append(f"Discarded {wt} left by an earlier pass.")
+    run(["git", "worktree", "prune"], cwd=root)
+    if run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root)[0] == 0:
+        rc, _, err = run(["git", "branch", "-D", branch], cwd=root)
+        if rc != 0:
+            raise ReleaseError(f"Local branch {branch} already exists and could not be deleted ({err}); "
+                               "inspect it and delete it to retry.")
+        notes.append(f"Deleted unpushed branch {branch} left by an earlier pass.")
+    return notes
+
+
 def prepare(st: dict) -> dict:
+    notes = discard_unpushed(st)
     os.makedirs(os.path.dirname(st["worktree_path"]), exist_ok=True)
     must(["git", "worktree", "add", st["worktree_path"], "-b", st["branch"], st["base_sha"]],
          cwd=st["repo_root"])
-    return {"worktree_path": st["worktree_path"]}
+    return {"worktree_path": st["worktree_path"], "cleanup": notes}
 
 
 def build(st: dict) -> dict:

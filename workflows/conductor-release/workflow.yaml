@@ -11,6 +11,7 @@
 #     ↓  ↘ nothing_to_release  no pending changelog fragments (or no commits)
 #     ↓  ↘ failed              inconsistent state, or a release already open
 #   prepare (script)         worktree on chore/release-X.Y.Z at the pinned main
+#     ↓                      (replacing an unpushed one an earlier pass left)
 #     ↓
 #   auditor                  audit every commit; add missing fragments and fix
 #     ↓                      stale ones (changelog.d/ only)
@@ -42,7 +43,9 @@
 #   it in the PR's notes. Every refusal ends the run as failed with the reason,
 #   leaving whatever it made (worktree, branch, PR) in place for a human; the
 #   next run refuses to start while a `chore/release-*` PR is open or the
-#   release branch exists, so it can never cut two releases at once.
+#   release branch exists on origin, so it can never cut two releases at once.
+#   A worktree and branch left by a pass that failed before pushing (a network
+#   blip in build, a timeout) are discarded by `prepare`, so a retry recovers.
 #
 # Testing locally
 #   Lint, type checks and tests run in the release PR's CI on Linux and

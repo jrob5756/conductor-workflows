@@ -1,5 +1,7 @@
 import importlib.util
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 from jinja2 import Environment, StrictUndefined
@@ -129,6 +131,42 @@ class RoutingTests(unittest.TestCase):
         agents = [a["name"] for a in WORKFLOW["agents"] if a.get("type") is None]
         self.assertEqual(agents, ["auditor"])
         self.assertEqual(AGENTS["auditor"]["working_dir"], "{{ release_state.output.worktree_path }}")
+
+
+class PrepareTests(unittest.TestCase):
+    """A retried pass must recover from the worktree and branch a failed pass left."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = str(Path(tmp.name, "conductor").resolve())
+        self.git("init", "-q", "-b", "main", self.root, cwd=tmp.name)
+        Path(self.root, "README.md").write_text("x\n")
+        self.git("add", "README.md")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init")
+        self.state = {"repo_root": self.root, "base_sha": self.git("rev-parse", "HEAD"),
+                      "branch": "chore/release-0.1.2",
+                      "worktree_path": str(Path(tmp.name, "conductor.worktrees", "release-0.1.2"))}
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_a_retry_replaces_the_unpushed_worktree_and_branch(self):
+        release.prepare(self.state)
+        Path(self.state["worktree_path"], "changelog.d").mkdir()
+        Path(self.state["worktree_path"], "changelog.d", "1.fixed.md").write_text("half-done audit\n")
+        result = release.prepare(self.state)
+        self.assertEqual(len(result["cleanup"]), 2, result)
+        self.assertFalse(Path(self.state["worktree_path"], "changelog.d").exists())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.state["worktree_path"]), self.state["base_sha"])
+
+    def test_a_path_that_is_not_a_worktree_is_never_deleted(self):
+        Path(self.state["worktree_path"]).mkdir(parents=True)
+        Path(self.state["worktree_path"], "keep.txt").write_text("mine\n")
+        with self.assertRaises(release.ReleaseError):
+            release.prepare(self.state)
+        self.assertTrue(Path(self.state["worktree_path"], "keep.txt").exists())
 
 
 if __name__ == "__main__":
