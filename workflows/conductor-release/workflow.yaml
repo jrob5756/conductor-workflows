@@ -52,7 +52,9 @@
 #   Windows, not here: about 270 managed-workspace tests fail on macOS by
 #   design, and the release diff touches no code. `uv lock --offline` runs
 #   without UV_INDEX_URL / UV_DEFAULT_INDEX, so the lock keeps its recorded
-#   sources and changes only the conductor-cli version.
+#   sources and changes only the conductor-cli version. The build bumps that
+#   version in uv.lock itself first, so uv only confirms the lock and never
+#   needs the locked packages in its (possibly empty) cache.
 #
 # Usage
 #   conductor run conductor-release@public --input dry_run=true

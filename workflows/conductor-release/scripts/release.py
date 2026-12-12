@@ -141,6 +141,16 @@ def set_project_version(pyproject: str, old: str, new: str) -> str:
     return head + updated
 
 
+def set_lock_version(lock: str, old: str, new: str) -> str:
+    """Bump conductor-cli's own entry in uv.lock, so `uv lock --offline` only has to
+    confirm the lock instead of re-resolving from a uv cache that may be empty."""
+    pattern = rf'^(\[\[package\]\]\nname = "conductor-cli"\nversion = )"{re.escape(old)}"$'
+    updated, count = re.subn(pattern, rf'\g<1>"{new}"', lock, count=1, flags=re.MULTILINE)
+    if count != 1:
+        raise ReleaseError(f'uv.lock has no conductor-cli package at version "{old}".')
+    return updated
+
+
 def lock_diff_ok(diff: str, old: str, new: str) -> bool:
     """True when the only change to uv.lock is conductor-cli's version line."""
     changed = [line for line in diff.splitlines()
@@ -336,6 +346,8 @@ def build(st: dict) -> dict:
 
     pyproject = Path(wt, "pyproject.toml")
     pyproject.write_text(set_project_version(pyproject.read_text(encoding="utf-8"), old, new), encoding="utf-8")
+    lock = Path(wt, "uv.lock")
+    lock.write_text(set_lock_version(lock.read_text(encoding="utf-8"), old, new), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if k not in UV_ENV_DROP}
     must(["uv", "lock", "--offline"], cwd=wt, env=env, timeout=600)
     if not lock_diff_ok(must(["git", "diff", "-U0", "--", "uv.lock"], cwd=wt), old, new):

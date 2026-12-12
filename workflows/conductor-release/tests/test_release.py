@@ -74,6 +74,20 @@ class LockDiffTests(unittest.TestCase):
         self.assertFalse(release.lock_diff_ok("", "0.1.50", "0.1.51"))
 
 
+class LockVersionTests(unittest.TestCase):
+    LOCK = ('version = 1\nrevision = 3\n\n[[package]]\nname = "colorama"\nversion = "0.1.50"\n\n'
+            '[[package]]\nname = "conductor-cli"\nversion = "0.1.50"\nsource = { editable = "." }\n')
+
+    def test_only_conductor_cli_is_bumped(self):
+        updated = release.set_lock_version(self.LOCK, "0.1.50", "0.1.51")
+        self.assertIn('name = "conductor-cli"\nversion = "0.1.51"', updated)
+        self.assertIn('name = "colorama"\nversion = "0.1.50"', updated)
+
+    def test_a_mismatched_version_is_refused(self):
+        with self.assertRaises(release.ReleaseError):
+            release.set_lock_version(self.LOCK, "0.1.49", "0.1.51")
+
+
 class ChangelogTests(unittest.TestCase):
     TEXT = "# Changelog\n\n## [Unreleased]\n\n<!-- towncrier release notes start -->\n\n## [0.1.51] - 2026-12-08\n\n### Fixed\n\n- A fix (#694)\n\n## [0.1.50] - 2026-12-05\n\n### Added\n\n- Old\n"
 
@@ -167,6 +181,49 @@ class PrepareTests(unittest.TestCase):
         with self.assertRaises(release.ReleaseError):
             release.prepare(self.state)
         self.assertTrue(Path(self.state["worktree_path"], "keep.txt").exists())
+
+
+class BuildTests(unittest.TestCase):
+    """`uv lock --offline` cannot re-resolve when the uv cache lacks a locked package."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.wt = tmp.name
+        files = {
+            "pyproject.toml": '[project]\nname = "conductor-cli"\nversion = "0.1.50"\n',
+            "uv.lock": LockVersionTests.LOCK,
+            "CHANGELOG.md": f"# Changelog\n\n{release.MARKER}\n",
+            "changelog.d/1.fixed.md": "Fixed a thing.\n",
+        }
+        for name, text in files.items():
+            Path(self.wt, name).parent.mkdir(exist_ok=True)
+            Path(self.wt, name).write_text(text)
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.wt, check=True, capture_output=True)
+        real_must = release.must
+
+        def fake_must(args, cwd=None, **kwargs):
+            if args[0] == "make":
+                Path(self.wt, "changelog.d", "1.fixed.md").unlink()
+                Path(self.wt, "CHANGELOG.md").write_text(
+                    f"# Changelog\n\n{release.MARKER}\n\n## [0.1.51] - 2026-01-01\n\n- Fixed a thing.\n")
+                return ""
+            if args[0] == "uv":
+                project = release.project_version(Path(self.wt, "pyproject.toml").read_text())
+                if f'name = "conductor-cli"\nversion = "{project}"' not in Path(self.wt, "uv.lock").read_text():
+                    raise release.ReleaseError("`uv lock --offline` failed: oras was not found in the cache")
+                return ""
+            return real_must(args, cwd=cwd, **kwargs)
+
+        release.must = fake_must
+        self.addCleanup(setattr, release, "must", real_must)
+
+    def test_the_lock_is_bumped_without_resolving_from_the_cache(self):
+        result = release.build({"worktree_path": self.wt, "current_version": "0.1.50", "version": "0.1.51"})
+        self.assertEqual(result["files"], ["CHANGELOG.md", "changelog.d/1.fixed.md", "pyproject.toml", "uv.lock"])
+        self.assertIn('name = "conductor-cli"\nversion = "0.1.51"', Path(self.wt, "uv.lock").read_text())
 
 
 if __name__ == "__main__":
