@@ -1,8 +1,11 @@
 import importlib.util
+import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from jinja2 import Environment, StrictUndefined
 import yaml
@@ -224,6 +227,59 @@ class BuildTests(unittest.TestCase):
         result = release.build({"worktree_path": self.wt, "current_version": "0.1.50", "version": "0.1.51"})
         self.assertEqual(result["files"], ["CHANGELOG.md", "changelog.d/1.fixed.md", "pyproject.toml", "uv.lock"])
         self.assertIn('name = "conductor-cli"\nversion = "0.1.51"', Path(self.wt, "uv.lock").read_text())
+
+
+class PinnedIdentityTests(unittest.TestCase):
+    """Pushes must not depend on which gh account is globally active.
+
+    With another stored account active, `gh auth git-credential` refuses the
+    account named in origin's URL and git falls back to a password prompt,
+    which fails without a terminal.
+    """
+
+    STATE = {"worktree_path": "", "version": "0.1.51", "tag": "v0.1.51", "branch": "chore/release-0.1.51",
+             "last_tag": "v0.1.50", "commits": [], "base_sha": "0" * 40, "repo_root": ""}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        Path(tmp.name, "CHANGELOG.md").write_text("## [0.1.51] - 2026-01-01\n\n- Fixed a thing.\n")
+        self.state = {**self.STATE, "worktree_path": tmp.name}
+        self.calls = []
+        env = mock.patch.dict(os.environ, {"GH_TOKEN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def fake_must(self, args, cwd=None, **kwargs):
+        self.calls.append((args, os.environ.get("GH_TOKEN")))
+        if args[:3] == ["gh", "pr", "create"]:
+            return "https://github.com/microsoft/conductor/pull/7"
+        if args[:3] == ["gh", "pr", "view"]:
+            return json.dumps({"number": 7, "url": "https://github.com/microsoft/conductor/pull/7",
+                               "headRefOid": "a" * 40})
+        return ""
+
+    def open_pr(self, select):
+        account_env = {"GH_TOKEN": "test-token", "GH_HOST": "github.com", "GIT_TERMINAL_PROMPT": "0"}
+        with mock.patch.object(release, "must", self.fake_must), \
+                mock.patch.object(release.github_auth, "select_account", select), \
+                mock.patch.object(release.github_auth, "account_environment", return_value=account_env):
+            return release.open_pr(self.state, {"audit": "", "notes": []})
+
+    def test_the_branch_is_pushed_with_the_writable_accounts_credential(self):
+        select = mock.Mock(return_value=({"gh_user": "release-bot", "auth_source": "stored"}, {}))
+        self.assertEqual(self.open_pr(select)["pr_number"], 7)
+        select.assert_called_once_with("github.com", "microsoft/conductor")
+        push = next((args, token) for args, token in self.calls if "push" in args)
+        self.assertEqual(push[1], "test-token")
+        self.assertEqual(push[0][:5], ["git", "-c", "credential.helper=",
+                                       "-c", "credential.helper=!gh auth git-credential"])
+
+    def test_no_writable_account_fails_before_anything_is_committed(self):
+        select = mock.Mock(side_effect=release.github_auth.AuthError("No usable GitHub identity."))
+        with self.assertRaisesRegex(release.ReleaseError, "No usable GitHub identity"):
+            self.open_pr(select)
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":

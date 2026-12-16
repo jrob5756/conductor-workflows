@@ -61,9 +61,9 @@
 #   conductor run conductor-release@public --input repo=~/src/oss/conductor
 #   conductor run conductor-release@public --input version=0.2.0
 #
-# Requires: git, gh (authenticated with push and merge rights on
-# microsoft/conductor), uv, make and python3 on PATH, and a clone of
-# microsoft/conductor at `repo`.
+# Requires: git, gh (with a stored account that has push and merge rights on
+# microsoft/conductor; pushes and merges use it whichever account is active),
+# uv, make and python3 on PATH, and a clone of microsoft/conductor at `repo`.
 
 workflow:
   name: conductor-release

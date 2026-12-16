@@ -30,7 +30,15 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "pr_review"))
+
+import github_auth  # noqa: E402  (copy of pr-review/scripts/github_auth.py)
+
 NAME_WITH_OWNER = "microsoft/conductor"
+HOST = "github.com"
+# Pushes use gh's credential for the pinned identity, never an ambient helper or
+# the account named in origin's URL (gh refuses it while another one is active).
+GIT_AUTH = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
 ORIGIN = re.compile(r"github\.com[:/]microsoft/conductor(\.git)?/?$", re.IGNORECASE)
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
@@ -66,6 +74,21 @@ def must(args: list[str], cwd: str | None = None, **kwargs) -> str:
     if rc != 0:
         raise ReleaseError(f"`{' '.join(args)}` failed: {err or out or f'exit {rc}'}")
     return out
+
+
+def pin_identity() -> str:
+    """Run this process's gh and git calls as a stored account with write access.
+
+    The global gh account can be switched at any time (to one without access to
+    microsoft/conductor); pinning GH_TOKEN keeps every write on the same identity.
+    """
+    try:
+        identity, _ = github_auth.select_account(HOST, NAME_WITH_OWNER)
+        env = github_auth.account_environment(HOST, identity["gh_user"], identity["auth_source"])
+    except github_auth.AuthError as exc:
+        raise ReleaseError(str(exc)) from exc
+    os.environ.update(env)
+    return identity["gh_user"]
 
 
 def gh_json(args: list[str]) -> object:
@@ -365,9 +388,10 @@ def build(st: dict) -> dict:
 def open_pr(st: dict, audit: dict) -> dict:
     wt, version = st["worktree_path"], st["version"]
     section = changelog_section(Path(wt, "CHANGELOG.md").read_text(encoding="utf-8"), version)
+    pin_identity()
     must(["git", "add", "-A", "--", "CHANGELOG.md", "changelog.d", "pyproject.toml", "uv.lock"], cwd=wt)
     must(["git", "commit", "-m", f"chore(release): cut {version}"], cwd=wt)
-    must(["git", "push", "-u", "origin", st["branch"]], cwd=wt, timeout=600)
+    must(["git", *GIT_AUTH, "push", "-u", "origin", st["branch"]], cwd=wt, timeout=600)
     url = must(["gh", "pr", "create", "-R", NAME_WITH_OWNER, "--base", "main", "--head", st["branch"],
                 "--title", f"chore(release): cut {version}", "--body", pr_body(st, audit, section)], cwd=wt)
     view = gh_json(["pr", "view", url, "-R", NAME_WITH_OWNER, "--json", "number,url,headRefOid"])
@@ -376,6 +400,7 @@ def open_pr(st: dict, audit: dict) -> dict:
 
 def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
     root, tag, version = st["repo_root"], st["tag"], st["version"]
+    pin_identity()
     rc, out, err = run(["gh", "pr", "merge", pr, "-R", NAME_WITH_OWNER, "--squash",
                         "--match-head-commit", head_sha])
     view = {}
@@ -387,7 +412,7 @@ def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
     if view.get("state") != "MERGED":
         raise ReleaseError(f"PR #{pr} did not merge: {err or out or view.get('state')}")
     merge_sha = view["mergeCommit"]["oid"]
-    run(["git", "push", "origin", "--delete", st["branch"]], cwd=root)
+    run(["git", *GIT_AUTH, "push", "origin", "--delete", st["branch"]], cwd=root)
 
     must(["git", "fetch", "origin", "--prune", "--tags"], cwd=root)
     if run(["git", "merge-base", "--is-ancestor", merge_sha, "origin/main"], cwd=root)[0] != 0:
@@ -400,7 +425,7 @@ def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
             must(["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"], cwd=root):
         raise ReleaseError(f"Tag {tag} appeared while the release PR was open; not moving it.")
     must(["git", "tag", tag, merge_sha], cwd=root)
-    must(["git", "push", "origin", f"refs/tags/{tag}"], cwd=root)
+    must(["git", *GIT_AUTH, "push", "origin", f"refs/tags/{tag}"], cwd=root)
     return {"merge_sha": merge_sha}
 
 
