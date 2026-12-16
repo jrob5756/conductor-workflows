@@ -20,7 +20,8 @@
 #     ↓  ↘ discard → $end      dry_run: throw the worktree away, push nothing
 #   open_pr (script)         commit, push, open the release PR
 #     ↓
-#   ci_wait (script)         pr-review's CI logic: wait on the pinned head
+#   ci_wait (script)         pr-review's CI logic: wait on the pinned head,
+#     ↓                      re-running failed Actions runs once (flaky tests)
 #     ↓  ↘ failed              CI did not pass; the PR stays open
 #   merge_tag (script)       squash-merge that head, tag the merge commit and
 #     ↓                      push the tag (the release trigger)
@@ -294,17 +295,19 @@ agents:
       - to: ci_wait
 
   - name: ci_wait
-    description: Waits for CI on the release PR's head the way pr-review does, and pins the commit that may be merged
+    description: Waits for CI on the release PR's head the way pr-review does, re-running failed Actions runs once, and pins the commit that may be merged
     # pr-review's ci.py, copied with ship's wait_for_ci.py into scripts/ because
     # a registry fetch downloads only this directory; a test fails if they drift.
+    # release_ci.py calls it a second time when only Actions runs failed: the
+    # release diff touches no code, so that is nearly always a flaky test.
     type: script
     command: python3
-    timeout: 2400
+    timeout: 4500
     input:
       - open_pr.output.pr_number
       - workflow.input.ignored_checks
     args:
-      - "{{ workflow.dir }}/scripts/wait_for_ci.py"
+      - "{{ workflow.dir }}/scripts/release_ci.py"
       - microsoft/conductor
       - "{{ open_pr.output.pr_number }}"
       - "{{ workflow.input.ignored_checks | tojson }}"
