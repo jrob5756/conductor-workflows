@@ -282,5 +282,54 @@ class PinnedIdentityTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+class MergeBaseTests(unittest.TestCase):
+    """A squash-merge onto a main that moved during CI releases an untested tree."""
+
+    BASE, MOVED, HEAD, MERGE = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    STATE = {"repo_root": "", "tag": "v0.1.51", "version": "0.1.51", "branch": "chore/release-0.1.51",
+             "base_sha": BASE}
+
+    def setUp(self):
+        self.calls = []
+        self.main = self.BASE
+        for name, fake in (("run", self.fake_run), ("must", self.fake_must),
+                           ("pin_identity", lambda: "release-bot")):
+            patcher = mock.patch.object(release, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_run(self, args, cwd=None, **kwargs):
+        self.calls.append(args)
+        return 0, "", ""
+
+    def fake_must(self, args, cwd=None, **kwargs):
+        self.calls.append(args)
+        if args[:2] == ["git", "ls-remote"] and "refs/heads/main" in args:
+            return f"{self.main}\trefs/heads/main"
+        if args[:3] == ["gh", "pr", "view"]:
+            return json.dumps({"state": "MERGED", "mergeCommit": {"oid": self.MERGE}})
+        if args[:2] == ["git", "rev-parse"]:
+            return self.BASE
+        if args[:2] == ["git", "show"] and args[2].endswith(":pyproject.toml"):
+            return '[project]\nversion = "0.1.51"\n'
+        if args[:2] == ["git", "show"]:
+            return "## [0.1.51] - 2026-01-01\n"
+        return ""
+
+    def test_a_moved_main_closes_the_pr_instead_of_merging(self):
+        self.main = self.MOVED
+        with self.assertRaisesRegex(release.ReleaseError, "moved from 11111111 to 22222222.*next pass re-cuts"):
+            release.merge_tag(self.STATE, "7", self.HEAD)
+        self.assertFalse([c for c in self.calls if c[:3] == ["gh", "pr", "merge"]])
+        self.assertFalse([c for c in self.calls if c[:2] == ["git", "tag"] or "refs/tags/v0.1.51" in c])
+        self.assertTrue([c for c in self.calls if c[:3] == ["gh", "pr", "close"]])
+        self.assertTrue([c for c in self.calls if "--delete" in c and "chore/release-0.1.51" in c])
+
+    def test_an_unmoved_main_is_merged_and_tagged(self):
+        self.assertEqual(release.merge_tag(self.STATE, "7", self.HEAD), {"merge_sha": self.MERGE})
+        self.assertTrue([c for c in self.calls if c[:3] == ["gh", "pr", "merge"] and self.HEAD in c])
+        self.assertIn(["git", "tag", "v0.1.51", self.MERGE], self.calls)
+
+
 if __name__ == "__main__":
     unittest.main()

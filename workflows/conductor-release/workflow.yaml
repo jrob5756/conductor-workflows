@@ -25,6 +25,8 @@
 #     ↓  ↘ failed              CI did not pass; the PR stays open
 #   merge_tag (script)       squash-merge that head, tag the merge commit and
 #     ↓                      push the tag (the release trigger)
+#     ↓  ↘ failed              main moved during CI: the PR is closed and the
+#     ↓                        retried pass re-cuts the release
 #   verify (script)          watch release.yml, check the GitHub Release's
 #     ↓                      assets, remove the worktree and branch
 #   $end

@@ -401,6 +401,19 @@ def open_pr(st: dict, audit: dict) -> dict:
 def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
     root, tag, version = st["repo_root"], st["tag"], st["version"]
     pin_identity()
+    # CI ran on the head cut from base_sha, and the auditor saw only commits up
+    # to it. A squash-merge onto a main that moved since would release commits
+    # neither verified, so close the PR and let the retried pass re-cut it.
+    heads = must(["git", "ls-remote", "origin", "refs/heads/main"], cwd=root).split()
+    main_sha = heads[0] if heads else ""
+    if main_sha != st["base_sha"]:
+        closed = run(["gh", "pr", "close", pr, "-R", NAME_WITH_OWNER, "--comment",
+                      f"main moved to {main_sha[:8]} while CI ran; the next release pass re-cuts {version}."])[0] == 0
+        deleted = closed and run(["git", *GIT_AUTH, "push", "origin", "--delete", st["branch"]], cwd=root)[0] == 0
+        then = ("Closed it and deleted its branch; the next pass re-cuts the release from the new main."
+                if deleted else f"Close it and delete {st['branch']} on origin so the next pass can re-cut it.")
+        raise ReleaseError(f"origin/main moved from {st['base_sha'][:8]} to {main_sha[:8] or '(unknown)'} while "
+                           f"CI ran on PR #{pr}, so merging it would release unaudited, untested commits. {then}")
     rc, out, err = run(["gh", "pr", "merge", pr, "-R", NAME_WITH_OWNER, "--squash",
                         "--match-head-commit", head_sha])
     view = {}
@@ -417,6 +430,10 @@ def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
     must(["git", "fetch", "origin", "--prune", "--tags"], cwd=root)
     if run(["git", "merge-base", "--is-ancestor", merge_sha, "origin/main"], cwd=root)[0] != 0:
         raise ReleaseError(f"Merge commit {merge_sha} is not on origin/main.")
+    if must(["git", "rev-parse", f"{merge_sha}^"], cwd=root) != st["base_sha"]:
+        raise ReleaseError(f"PR #{pr} merged as {merge_sha} on top of a main that moved past "
+                           f"{st['base_sha'][:8]}; not tagging an untested tree. Tag {tag} by hand once CI "
+                           "passes on main.")
     if project_version(must(["git", "show", f"{merge_sha}:pyproject.toml"], cwd=root)) != version:
         raise ReleaseError(f"pyproject.toml at {merge_sha} is not {version}.")
     if section_count(must(["git", "show", f"{merge_sha}:CHANGELOG.md"], cwd=root), version) != 1:
