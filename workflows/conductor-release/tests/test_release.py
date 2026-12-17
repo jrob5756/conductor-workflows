@@ -331,5 +331,28 @@ class MergeBaseTests(unittest.TestCase):
         self.assertIn(["git", "tag", "v0.1.51", self.MERGE], self.calls)
 
 
+class FixForwardBaseTagTests(unittest.TestCase):
+    """When a tagged release's workflow failed to publish, fix forward to the next patch."""
+
+    def test_matching_tag_passes_through(self):
+        self.assertEqual(release.resolve_base_tag("v0.1.54", "v0.1.54", []), ("v0.1.54", ""))
+
+    def test_failed_release_workflow_fixes_forward_from_top_tag(self):
+        runs = [{"status": "completed", "conclusion": "failure",
+                 "url": "https://github.com/microsoft/conductor/actions/runs/1"}]
+        base, note = release.resolve_base_tag("v0.1.54", "v0.1.55", runs)
+        self.assertEqual(base, "v0.1.55")
+        self.assertIn("v0.1.55", note)
+        self.assertIn("fixing forward", note)
+
+    def test_in_progress_or_missing_or_successful_run_still_blocks(self):
+        with self.assertRaisesRegex(release.ReleaseError, "still in_progress"):
+            release.resolve_base_tag("v0.1.54", "v0.1.55", [{"status": "in_progress", "conclusion": None, "url": ""}])
+        with self.assertRaisesRegex(release.ReleaseError, "half-published"):
+            release.resolve_base_tag("v0.1.54", "v0.1.55", [])
+        with self.assertRaisesRegex(release.ReleaseError, "half-published"):
+            release.resolve_base_tag("v0.1.54", "v0.1.55", [{"status": "completed", "conclusion": "success", "url": ""}])
+
+
 if __name__ == "__main__":
     unittest.main()

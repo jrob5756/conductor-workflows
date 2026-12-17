@@ -50,6 +50,7 @@ MARKER = "<!-- towncrier release notes start -->"
 # the lock alone.
 UV_ENV_DROP = ("UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_EXTRA_INDEX_URL", "UV_FROZEN", "UV_LOCKED")
 EXPECTED_ASSETS = ("constraints.txt", "constraints.txt.sha256")
+FAILED_CONCLUSIONS = {"failure", "cancelled", "timed_out"}
 RUN_APPEAR_SECONDS = 300
 RUN_FINISH_SECONDS = 2700
 POLL_SECONDS = 15
@@ -139,6 +140,33 @@ def latest_published(releases: list[dict]) -> str:
     return max(published, key=lambda r: r["publishedAt"])["tagName"] if published else ""
 
 
+def resolve_base_tag(last_tag: str, top: str, runs: list[dict]) -> tuple[str, str]:
+    """Resolve the baseline tag when `top` on origin/main is ahead of `last_tag` (latest published release).
+
+    If `top`'s latest Release workflow run already concluded in failure, the tag was pushed and
+    never published; fix forward from `top` (e.g. cut the next patch) instead of blocking forever.
+    Any in-progress run or unexplained mismatch still raises ReleaseError.
+    """
+    if top == last_tag:
+        return last_tag, ""
+    if not runs:
+        raise ReleaseError(f"The highest tag on origin/main is {top}, but the latest published release is "
+                           f"{last_tag}. A release may be half-published; finish or clean it up by hand.")
+    latest = runs[0]
+    status = str(latest.get("status") or "")
+    conclusion = str(latest.get("conclusion") or "")
+    url = str(latest.get("url") or "")
+    if status != "completed":
+        raise ReleaseError(f"The Release workflow for {top} is still {status or 'running'}"
+                           + (f": {url}" if url else "") + "; wait for it to finish.")
+    if conclusion in FAILED_CONCLUSIONS:
+        return top, (f"Previous tag {top} never published (Release workflow concluded {conclusion}"
+                     + (f": {url}" if url else "") + "); fixing forward from it.")
+    raise ReleaseError(f"The highest tag on origin/main is {top} (Release workflow concluded {conclusion or 'unknown'}), "
+                       f"but the latest published release is {last_tag}. A release may be half-published; "
+                       "finish or clean it up by hand.")
+
+
 def fragment_names(paths: list[str]) -> list[str]:
     names = [Path(p).name for p in paths]
     return sorted(n for n in names if n != "README.md" and not n.startswith("."))
@@ -221,6 +249,10 @@ def pr_body(state: dict, audit: dict, section: str) -> str:
         "",
         f"Previous release: `{state['last_tag']}`. Audited all **{len(state['commits'])}** commits in "
         f"`{state['last_tag']}..{state['base_sha'][:8]}`.",
+    ]
+    if state.get("fix_forward_note"):
+        lines += ["", str(state["fix_forward_note"])]
+    lines += [
         "",
         (audit.get("audit") or "").strip(),
         "",
@@ -270,9 +302,11 @@ def state(repo_arg: str, requested: str, force: str) -> dict:
         raise ReleaseError(f"The latest published release {last_tag} is not reachable from origin/main.")
     reachable = must(["git", "tag", "--merged", base_sha, "--list", "v*"], cwd=root).split()
     top = highest_tag(reachable)
+    fix_forward_note = ""
     if top != last_tag:
-        raise ReleaseError(f"The highest tag on origin/main is {top}, but the latest published release is "
-                           f"{last_tag}. A release may be half-published; finish or clean it up by hand.")
+        tag_runs = gh_json(["run", "list", "-R", NAME_WITH_OWNER, "--workflow", "release.yml", "--branch", top,
+                            "--json", "databaseId,status,conclusion,url", "--limit", "5"])
+        last_tag, fix_forward_note = resolve_base_tag(last_tag, top, tag_runs if isinstance(tag_runs, list) else [])
 
     current = project_version(must(["git", "show", f"{base_sha}:pyproject.toml"], cwd=root))
     if current != last_tag[1:]:
@@ -287,7 +321,7 @@ def state(repo_arg: str, requested: str, force: str) -> dict:
                                     cwd=root).splitlines())
     common = {"repo_root": root, "name_with_owner": NAME_WITH_OWNER, "base_sha": base_sha,
               "last_tag": last_tag, "current_version": current, "commits": commits,
-              "fragments": fragments}
+              "fragments": fragments, "fix_forward_note": fix_forward_note}
     if not commits:
         return {**common, "nothing_to_release": True, "reason": f"No commits since {last_tag}."}
     if not fragments and force != "true":
