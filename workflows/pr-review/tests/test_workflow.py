@@ -254,15 +254,18 @@ class WorkflowRoutingTests(unittest.TestCase):
         })
 
     def test_clean_and_dropped_findings_offer_approval(self):
-        self.assertEqual(self.route("build_questions", {"ok": True, "question_count": 0}), "review_clear_gate")
-        self.assertEqual(self.route("apply_triage", {"ok": True, "approved_count": 0}), "review_clear_gate")
+        for merge in (True, False):
+            workflow = {"input": {"merge": merge}}
+            gate = "review_clear_gate" if merge else "review_clear_approve_only"
+            self.assertEqual(self.route("build_questions", {"ok": True, "question_count": 0}, workflow=workflow), gate)
+            self.assertEqual(self.route("apply_triage", {"ok": True, "approved_count": 0}, workflow=workflow), gate)
         self.assertEqual(self.route("apply_triage", {"ok": False}), "cleanup")
         self.assertEqual(self.agents["review_clear_gate"]["options"][0]["route"], "approval_writer")
 
     @staticmethod
-    def clean_followup(auto_approve=True, **overrides):
+    def clean_followup(auto_approve=True, merge=True, **overrides):
         context = {
-            "workflow": {"input": {"auto_approve": auto_approve}},
+            "workflow": {"input": {"auto_approve": auto_approve, "merge": merge}},
             "pr_resolver": {"output": {"state": "OPEN", "is_draft": False, "author": "them", "gh_user": "me"}},
             "prior_review": {"output": {"items_dropped": 0, "other_login_items": 0, "thread_error": ""}},
         }
@@ -301,6 +304,23 @@ class WorkflowRoutingTests(unittest.TestCase):
         recheck = next(o for o in self.agents["merge_blocked_gate"]["options"] if o["value"] == "recheck")
         self.assertEqual(recheck["route"], "merge_readiness")
         self.assertIn("{{ pr_worktree.output.head_sha }}", self.agents["merge_pr"]["args"])
+
+    def test_approval_choices_match_the_merge_policy_without_changing_other_actions(self):
+        for base in ("review_clear", "followup", "followup_clear"):
+            normal = self.agents[f"{base}_gate"]
+            only = self.agents[f"{base}_approve_only"]
+            self.assertIn("Approve and merge", normal["options"][0]["label"])
+            self.assertIn("Approve only", only["options"][0]["label"])
+            self.assertNotIn("merge", only["options"][0]["label"].lower())
+            self.assertEqual(only["options"], [{**normal["options"][0], "label": only["options"][0]["label"]},
+                                               *normal["options"][1:]])
+        context = self.clean_followup(auto_approve=False, merge=False)
+        self.assertEqual(self.route("build_followup_questions", {"ok": True, "question_count": 0}, **context),
+                         "followup_clear_approve_only")
+        for kept, blocking, gate in ((0, 0, "followup_clear_approve_only"), (1, 0, "followup_approve_only"),
+                                     (1, 1, "followup_blocking_gate")):
+            output = {"ok": True, "approved_count": kept, "blocking_count": blocking}
+            self.assertEqual(self.route("apply_followup_triage", output, **context), gate)
 
     def test_preflight_inputs_are_available_at_execution(self):
         self.assertNotIn("pr_worktree.output.head_sha", self.agents["author_gate"]["input"])
@@ -509,10 +529,11 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual(json.loads(rendered), {
             "mode": "approval", "body": 'Looks good. Thanks for fixing "export"!\n',
         })
-        rendered = self.jinja.from_string(self.agents["post_note"]["stdin"]).render(
-            followup_clear_gate={"output": {"additional_input": {"note": "Verbatim"}}},
-        )
-        self.assertEqual(json.loads(rendered), {"mode": "note", "body": "Verbatim"})
+        for gate in ("followup_clear_gate", "followup_clear_approve_only"):
+            rendered = self.jinja.from_string(self.agents["post_note"]["stdin"]).render(
+                **{gate: {"output": {"additional_input": {"note": "Verbatim"}}}},
+            )
+            self.assertEqual(json.loads(rendered), {"mode": "note", "body": "Verbatim"})
 
     def test_all_approval_gates_use_contribution_specific_writer(self):
         for name in ("review_clear_gate", "followup_gate", "followup_clear_gate"):
@@ -618,7 +639,8 @@ class WorkflowRoutingTests(unittest.TestCase):
             "followup_blocking_gate",
         )
         self.assertEqual(
-            self.route("apply_followup_triage", {"ok": True, "approved_count": 2, "blocking_count": 0}),
+            self.route("apply_followup_triage", {"ok": True, "approved_count": 2, "blocking_count": 0},
+                       workflow={"input": {"merge": True}}),
             "followup_gate",
         )
         values = [o["value"] for o in self.agents["followup_blocking_gate"]["options"]]

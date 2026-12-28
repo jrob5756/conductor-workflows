@@ -202,7 +202,7 @@ Four inputs control repository-specific policy without changing the workflow:
 | Input | Default | Behavior |
 |-------|---------|----------|
 | `ignored_checks` | `["license/cla"]` | Exact, case-sensitive PR check names excluded from review-time waiting and findings. Pass `[]` to inspect every check, or a different array to replace the default. Exclusions are disclosed in the CI summary. |
-| `merge` | `true` | Approving also squash-merges the reviewed head once a fresh readiness check passes; if something blocks it, a gate shows the blockers and lets you recheck. Set `false` to finish after review/approval and cleanup, without merge checks or merging. |
+| `merge` | `true` | **Approve and merge** squash-merges the reviewed head once a fresh readiness check passes; if something blocks it, a gate shows the blockers and lets you recheck. Set `false` for **Approve only**, which finishes after posting the approval and cleaning up, without merge checks or merging. |
 | `auto_approve` | `true` | On a follow-up where every earlier point was addressed and nothing new or failing turned up, approve (and merge, with `merge=true`) without asking. A draft, your own PR, unreadable threads or older comments, or a review left under another `gh` account still asks. Set `false` to always ask. |
 | `decision_model` | `microsoft-decision-1-1` | Copilot decision model that may skip the concept review on a first pass (see below). Pass an empty string to always run it. |
 

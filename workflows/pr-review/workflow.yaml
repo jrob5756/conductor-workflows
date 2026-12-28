@@ -1378,6 +1378,7 @@ agents:
     command: python3
     timeout: 60
     input:
+      - workflow.input.merge
       - code_review.output.findings
       - ci_wait.output.findings
     args:
@@ -1386,6 +1387,8 @@ agents:
     routes:
       - to: cleanup
         when: "{{ not output.ok }}"
+      - to: review_clear_approve_only
+        when: "{{ output.question_count == 0 and not workflow.input.merge }}"
       - to: review_clear_gate
         when: "{{ output.question_count == 0 }}"
       - to: triage
@@ -1430,6 +1433,7 @@ agents:
     command: python3
     timeout: 60
     input:
+      - workflow.input.merge
       - build_questions.output.findings
       - triage.output.items
     args:
@@ -1438,11 +1442,16 @@ agents:
     routes:
       - to: cleanup
         when: "{{ not output.ok }}"
+      - to: review_clear_approve_only
+        when: "{{ output.approved_count == 0 and not workflow.input.merge }}"
       - to: review_clear_gate
         when: "{{ output.approved_count == 0 }}"
       - to: comment_writer
 
-  - name: review_clear_gate
+  # Gate labels are literal. Share the prompt and choices, but route to the
+  # approval-only variant when the run will stop after posting the review.
+  - &review_clear
+    name: review_clear_gate
     type: human_gate
     description: Offers LGTM when the full review has no findings left to post
     input:
@@ -1488,9 +1497,18 @@ agents:
       - label: Approve and merge, with a personal thank-you
         value: approve
         route: approval_writer
-      - label: Post nothing
+      - &stop_review
+        label: Post nothing
         value: stop
         route: cleanup
+
+  - <<: *review_clear
+    name: review_clear_approve_only
+    options:
+      - label: Approve only, with a personal thank-you
+        value: approve
+        route: approval_writer
+      - *stop_review
 
   # ---------------------------------------------------------------------------
   # Wording and posting
@@ -1962,6 +1980,7 @@ agents:
     command: python3
     timeout: 60
     input:
+      - workflow.input.merge
       - followup_review.output.items
       - followup_review.output.new_items
       - followup_review.output.duplicate_sources
@@ -1982,6 +2001,8 @@ agents:
              and (pr_resolver.output.author | lower) != (pr_resolver.output.gh_user | lower)
              and not prior_review.output.items_dropped and not prior_review.output.other_login_items
              and not prior_review.output.thread_error }}
+      - to: followup_clear_approve_only
+        when: "{{ output.question_count == 0 and not workflow.input.merge }}"
       - to: followup_clear_gate
         when: "{{ output.question_count == 0 }}"
       - to: followup_triage
@@ -2037,6 +2058,7 @@ agents:
     command: python3
     timeout: 60
     input:
+      - workflow.input.merge
       - build_followup_questions.output.findings
       - followup_triage.output.items
     args:
@@ -2045,13 +2067,18 @@ agents:
     routes:
       - to: cleanup
         when: "{{ not output.ok }}"
+      - to: followup_clear_approve_only
+        when: "{{ output.approved_count == 0 and not workflow.input.merge }}"
       - to: followup_clear_gate
         when: "{{ output.approved_count == 0 }}"
       - to: followup_blocking_gate
         when: "{{ output.blocking_count > 0 }}"
+      - to: followup_approve_only
+        when: "{{ not workflow.input.merge }}"
       - to: followup_gate
 
-  - name: followup_gate
+  - &followup
+    name: followup_gate
     type: human_gate
     description: The publish decision when points from your earlier review are still open
     input:
@@ -2148,15 +2175,26 @@ agents:
       - label: Approve and merge, with a personal thank-you
         value: approve
         route: confirm_threads_approve
-      - label: Post the points you kept as a review
+      - &post_points
+        label: Post the points you kept as a review
         value: comment
         route: followup_comment_writer
-      - label: Resolve the fixed threads, post nothing else
+      - &resolve_only
+        label: Resolve the fixed threads, post nothing else
         value: resolve_only
         route: confirm_threads_only
-      - label: Post nothing
-        value: stop
-        route: cleanup
+      - *stop_review
+
+  - <<: *followup
+    name: followup_approve_only
+    options:
+      - &approve_only
+        label: Approve only, with a personal thank-you
+        value: approve
+        route: confirm_threads_approve
+      - *post_points
+      - *resolve_only
+      - *stop_review
 
   - name: followup_blocking_gate
     type: human_gate
@@ -2247,7 +2285,8 @@ agents:
         value: stop
         route: cleanup
 
-  - name: followup_clear_gate
+  - &followup_clear
+    name: followup_clear_gate
     type: human_gate
     description: The publish decision when nothing from your earlier review is left to raise, whether because it all landed or because you let the rest go
     input:
@@ -2356,20 +2395,27 @@ agents:
       - label: Approve and merge, with a personal thank-you
         value: approve
         route: confirm_threads_approve
-      - label: Comment with a note I write
+      - &write_note
+        label: Comment with a note I write
         value: note
         route: confirm_threads_note
         prompt_for: note
         multiline: true
-      - label: Run the full review instead
+      - &full_review
+        label: Run the full review instead
         value: full_review
         route: concept_review
-      - label: Resolve the fixed threads, post nothing else
-        value: resolve_only
-        route: confirm_threads_only
-      - label: Post nothing
-        value: stop
-        route: cleanup
+      - *resolve_only
+      - *stop_review
+
+  - <<: *followup_clear
+    name: followup_clear_approve_only
+    options:
+      - *approve_only
+      - *write_note
+      - *full_review
+      - *resolve_only
+      - *stop_review
 
   - name: followup_comment_writer
     description: Words the earlier points and current CI findings you kept, distinguishing follow-up feedback from this pass's CI results
@@ -2814,7 +2860,8 @@ agents:
       - pr_worktree.output.worktree_path
       - pr_worktree.output.base_sha
       - pr_worktree.output.remote
-      - followup_clear_gate.output.additional_input
+      - followup_clear_gate.output.additional_input?
+      - followup_clear_approve_only.output.additional_input?
     args:
       - "{{ workflow.dir }}/scripts/github_auth.py"
       - "{{ bootstrap.output.host }}"
@@ -2831,7 +2878,7 @@ agents:
     # No agent reads this. A note you wrote yourself is already the wording you
     # want, and passing it through the writer would return something adjacent
     # to it that you never approved.
-    stdin: '{"mode": "note", "body": {{ followup_clear_gate.output.additional_input.note | default("") | tojson }}}'
+    stdin: '{"mode": "note", "body": {{ (followup_clear_gate if followup_clear_gate is defined else followup_clear_approve_only).output.additional_input.note | default("") | tojson }}}'
     routes:
       - to: cleanup
 
