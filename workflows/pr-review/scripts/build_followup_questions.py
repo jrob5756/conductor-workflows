@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sys
 
-from build_questions import normalize as normalize_ci_finding, question_for as ci_question_for
+from build_questions import annotate_ci, normalize as normalize_ci_finding, pending_questions, question_for as ci_question_for
 from triage_choices import (
     BLOCKING,
     DO_NOT_POST,
@@ -451,6 +451,7 @@ def main() -> None:
         item, _ = normalize_ci_finding(entry)
         if item is None:
             fail("CI finding could not be read.")
+        annotate_ci(item, entry, payload)
         outstanding.append({
             **item, "status": "ci", "source_type": "ci", "source_id": "", "source_ids": []
         })
@@ -468,18 +469,12 @@ def main() -> None:
         {
             "ok": True,
             "error": "",
-            "questions": [
-                ci_question_for(f) if f["status"] == "ci" else question_for(f)
-                for f in findings
-            ],
+            **pending_questions(findings, payload, lambda f: ci_question_for(f) if f["status"] == "ci" else question_for(f)),
             "findings": findings,
             "resolved": [
                 f"{STATUS_LABEL[str(item['status'])]}: {item['title']}"
                 for item in resolved[:RESOLVED_LIMIT]
             ],
-            "question_count": len(findings),
-            "blocking_count": len(blocking),
-            "recommended_count": len(recommended),
             "outstanding_count": len(outstanding),
             "addressed_count": sum(1 for item in resolved if item["status"] == ADDRESSED),
             "obsolete_count": sum(1 for item in resolved if item["status"] == OBSOLETE),

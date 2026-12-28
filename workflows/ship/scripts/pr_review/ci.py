@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import re
 import sys
@@ -183,7 +184,7 @@ def tracking(run: dict, action: str = "existing") -> dict:
     }
 
 
-def start(nwo: str, pr_number: str, head_sha: str) -> dict:
+def start(nwo: str, pr_number: str, head_sha: str, *, defer_failures=False) -> dict:
     findings, tracked, decisions = [], [], []
     error = ""
     deadline = time.monotonic() + START_TIMEOUT
@@ -199,11 +200,13 @@ def start(nwo: str, pr_number: str, head_sha: str) -> dict:
                     if run["event"] != "pull_request":
                         raise QueryError("Only pull_request runs can receive fork execution approval.")
                     action, endpoint = "approve", "approve"
-                elif run["status"] == "completed" and run.get("conclusion") not in PASSING:
+                elif run["status"] == "completed" and run.get("conclusion") not in PASSING and not defer_failures:
                     action, endpoint = "rerun", "rerun"
                 else:
                     tracked.append(tracking(run))
-                    decision = "Reused passing" if run["status"] == "completed" else "Already running"
+                    decision = "Already running"
+                    if run["status"] == "completed":
+                        decision = "Reused passing" if run["conclusion"] in PASSING else "Deferred to triage"
                     decisions.append(f"{decision}: {run_label(nwo, run)}")
                     continue
                 proc = retrying_command(
@@ -250,14 +253,27 @@ def start(nwo: str, pr_number: str, head_sha: str) -> dict:
     )
 
 
-def failed_jobs(nwo: str, run: dict, deadline: float) -> list[dict]:
-    jobs = paginated(
+def attempt_jobs(nwo: str, run: dict, deadline: float) -> list[dict]:
+    return paginated(
         f"repos/{nwo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100",
         "jobs", deadline,
     )
+
+
+def failed_jobs(nwo: str, run: dict, deadline: float) -> list[dict]:
     return [
-        job for job in jobs
+        job for job in attempt_jobs(nwo, run, deadline)
         if not isinstance(job.get("conclusion"), str) or job["conclusion"] not in PASSING
+    ]
+
+
+def retryable_jobs(jobs: list[dict]) -> list[dict]:
+    return [
+        {"id": job["id"], "name": str(job.get("name") or "Job"),
+         "steps": [str(step.get("name") or "")[:120] for step in job.get("steps") or []
+                   if isinstance(step, dict) and step.get("conclusion") == "failure"][:5]}
+        for job in jobs if type(job.get("id")) is int and job["id"] > 0
+        and job.get("conclusion") in ("failure", "timed_out")
     ]
 
 
@@ -367,7 +383,7 @@ def wait(nwo: str, pr_number: str, head_sha: str, data, timeout=WAIT_TIMEOUT, po
             latest = {execution_identity(run): run for run in current}
             tracked = [
                 item for item in tracked
-                if latest.get(tuple(item["execution_identity"]), {}).get("id", item["id"]) <= item["id"]
+                if item.get("retry_jobs") or latest.get(tuple(item["execution_identity"]), {}).get("id", item["id"]) <= item["id"]
             ]
             known = {item["id"] for item in tracked}
             for run in current:
@@ -390,6 +406,13 @@ def wait(nwo: str, pr_number: str, head_sha: str, data, timeout=WAIT_TIMEOUT, po
                     pending.append(label)
                 elif item["action"] == "approve" and run.get("conclusion") == "action_required":
                     pending.append(f"Waiting for fork approval to take effect: {label}")
+                elif item.get("retry_jobs") and run["conclusion"] in PASSING:
+                    passed = Counter(job.get("name") for job in attempt_jobs(nwo, run, deadline)
+                                     if job.get("conclusion") == "success")
+                    missing = Counter(item["retry_jobs"]) - passed
+                    if missing or run["conclusion"] != "success":
+                        failures.append(finding("Failed-job retry not verified", f"{label}. "
+                                                f"Check the retried jobs: {', '.join(missing or item['retry_jobs'])}."))
                 elif run.get("conclusion") not in PASSING:
                     failure = finding("PR CI did not pass", label)
                     failures.append(failure)
@@ -401,6 +424,8 @@ def wait(nwo: str, pr_number: str, head_sha: str, data, timeout=WAIT_TIMEOUT, po
                     ]
                     if details:
                         failure["body"] += ". " + "; ".join(details)
+                    if run["conclusion"] in ("failure", "timed_out") and (failed := retryable_jobs(jobs)):
+                        failure["actions"] = {**tracking(run), "jobs": failed}
                     represented.add(("run", nwo.lower(), str(run["id"])))
                     represented.add(failure_identity(run.get("html_url")))
                     for job in jobs:
@@ -465,11 +490,11 @@ def wait(nwo: str, pr_number: str, head_sha: str, data, timeout=WAIT_TIMEOUT, po
 
 def main(argv: list[str]) -> None:
     try:
-        if len(argv) not in (4, 5) or argv[0] not in {"start", "wait"} or (len(argv) == 5 and argv[0] != "wait"):
-            raise QueryError("Usage: ci.py <start|wait> <owner/repo> <pr_number> <reviewed_head_sha> [ignored_checks_json (wait only)]")
+        if len(argv) not in (4, 5) or argv[0] not in {"start", "review-start", "wait"} or (len(argv) == 5 and argv[0] != "wait"):
+            raise QueryError("Usage: ci.py <start|review-start|wait> <owner/repo> <pr_number> <reviewed_head_sha> [ignored_checks_json (wait only)]")
         mode, nwo, pr_number, head_sha = argv[:4]
-        if mode == "start":
-            payload = start(nwo, pr_number, head_sha)
+        if mode in ("start", "review-start"):
+            payload = start(nwo, pr_number, head_sha, defer_failures=mode == "review-start")
         else:
             exclusions = parse_json(argv[4], "ignored_checks") if len(argv) == 5 else []
             validate_ignored_checks(exclusions)

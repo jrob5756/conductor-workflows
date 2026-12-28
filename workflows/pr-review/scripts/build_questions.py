@@ -10,7 +10,7 @@ shape, and re-keying the findings guarantees the ids are unique and ordered.
 Both arrays are emitted. They join on `id`, and downstream steps read the
 normalized `findings` here rather than the reviewer's raw output.
 
-The triage outcomes come from three choices plus the free-text path: a choice
+Eligible Actions failures also offer one failed-job rerun. For wording, a choice
 reading "reword it" would record that label and no wording, since choices carry
 no follow-up prompt. The third choice is the severity the finding does *not*
 currently carry, so one tap moves it between blocking and recommended. The
@@ -27,6 +27,7 @@ Output:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 
@@ -36,6 +37,7 @@ from triage_choices import (
     FLIP_CHOICE,
     POST_AS_IS,
     RECOMMENDED,
+    RERUN,
     TITLE_LIMIT,
     line_of,
     severity_of,
@@ -129,6 +131,59 @@ def location_of(finding: dict[str, object]) -> str:
     return f"{path}:{line}" if line else str(path)
 
 
+def annotate_ci(finding, raw, payload):
+    """Only the verifier supplies retry targets. An agent can add prose, never remove a blocker."""
+    finding["ci_key"] = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+    run = raw.get("actions") if isinstance(raw, dict) else None
+    if not run:
+        return
+    if "saved" not in payload:
+        finding["retry_run"] = run["id"]
+    key = f"{run['id']}:{run['expected_attempt']}"
+    reports = payload.get("reports")
+    if not isinstance(reports, list):
+        return
+    matches = [r for r in reports if isinstance(r, dict) and r.get("key") == key]
+    if len(matches) != 1:
+        return
+    report = matches[0]
+    if (report.get("cause") not in ("code", "test", "flaky", "infrastructure", "configuration", "unknown")
+            or report.get("relationship") not in ("related", "likely related", "likely unrelated", "unrelated", "unknown")
+            or report.get("confidence") not in ("low", "medium", "high")):
+        return
+    for name, limit in (("evidence", 1200), ("action", 500)):
+        value = report.get(name)
+        if (not isinstance(value, str) or not value.strip() or len(value) > limit
+                or any(marker in value for marker in ("<!--", "://", "@", "\x00"))):
+            return
+    finding["body"] += (
+        f"\n\n{report['evidence'].strip()}\n\nAssessment: {report['cause']}; "
+        f"{report['relationship']} to this PR ({report['confidence']} confidence)."
+    )
+    finding["suggestion"] = report["action"].strip()
+
+
+def pending_questions(findings, payload, make_question):
+    """Code IDs are stable within each severity; CI must match the original run and attempt."""
+    saved = payload.get("saved", {}) if isinstance(payload, dict) else {}
+    pending = []
+    for finding in findings:
+        prior = saved.get(finding.get("ci_key", finding["id"]))
+        if prior:
+            finding["saved_answer"] = prior["answer"]
+            if "ci_key" in finding:
+                finding.update(body=prior["body"], suggestion=prior["suggestion"])
+        else:
+            pending.append(finding)
+    return {
+        "questions": [make_question(f) for f in pending],
+        "question_count": len(pending),
+        "blocking_count": sum(f["severity"] == BLOCKING for f in pending),
+        "recommended_count": sum(f["severity"] == RECOMMENDED for f in pending),
+        "rechecked": isinstance(payload, dict) and "saved" in payload,
+    }
+
+
 def question_for(finding: dict[str, object]) -> dict[str, object]:
     """Build one strictly `QuestionDef`-shaped entry. No other keys may appear."""
     severity = str(finding["severity"])
@@ -138,12 +193,17 @@ def question_for(finding: dict[str, object]) -> dict[str, object]:
     if finding["suggestion"]:
         hint_parts.append(f"Suggested fix: {finding['suggestion']}")
     hint_parts.append(answer_guidance(severity))
+    choices = [POST_AS_IS, FLIP_CHOICE[severity], DO_NOT_POST]
+    if "retry_run" in finding:
+        choices.append(RERUN)
+        hint_parts.append("Rerun failed jobs and their dependents once for this run. "
+                          "After triage, recheck CI before posting anything. Other decisions are kept.")
 
     return {
         "id": finding["id"],
         "text": f"{severity}: {finding['title']}{suffix}",
         "hint": "\n\n".join(hint_parts),
-        "choices": [POST_AS_IS, FLIP_CHOICE[severity], DO_NOT_POST],
+        "choices": choices,
         "allow_free_text": True,
         "default": POST_AS_IS,
         "required": False,
@@ -189,6 +249,8 @@ def main() -> None:
         finding, reason = normalize(entry)
         if finding is not None:
             finding["source_type"] = source_type
+            if source_type == "ci":
+                annotate_ci(finding, entry, parsed)
             normalized.append(finding)
         elif reason == "nit":
             nits += 1
@@ -215,11 +277,8 @@ def main() -> None:
         {
             "ok": True,
             "error": "",
-            "questions": [question_for(f) for f in findings],
+            **pending_questions(findings, parsed, question_for),
             "findings": findings,
-            "question_count": len(findings),
-            "blocking_count": len(blocking),
-            "recommended_count": len(recommended),
             "nits_dropped": nits,
         }
     )

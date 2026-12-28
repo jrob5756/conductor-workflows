@@ -19,6 +19,7 @@ This module is imported, never run.
 from __future__ import annotations
 
 POST_AS_IS = "Post as-is"
+RERUN = "Rerun failed jobs"
 DO_NOT_POST = "Do not post"
 POST_AS_BLOCKING = "Post as BLOCKING"
 POST_AS_RECOMMENDED = "Post as RECOMMENDED"

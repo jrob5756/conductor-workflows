@@ -14,6 +14,8 @@ sys.path.insert(0, str(SCRIPTS))
 SPEC = importlib.util.spec_from_file_location("ci_test_module", SCRIPTS / "ci.py")
 ci = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci)
+import ci_evidence
+import ci_retry
 SHA, MERGE = "a" * 40, "b" * 40
 PR = {
     "head": {"sha": SHA, "ref": "topic", "repo": {"full_name": "owner/repo"}},
@@ -42,6 +44,73 @@ def start_data(item=None, findings=None):
         findings or [], runs=[item], run_ids=[item["id"]],
         nwo="owner/repo", pr_number="1", reviewed_head_sha=SHA,
     )
+
+
+class DiagnosisTests(unittest.TestCase):
+    def test_excerpt_keeps_the_failure_not_the_warning_tail_or_credentials(self):
+        text = (
+            "E   ValidationError: empty receipt\nE   token=never-include-this\n"
+            + "tests/util.py:37: UserWarning: extra noise\n" * 100
+            + "FAILED tests/test_io.py::test_child_and_concurrent_local_context_on_windows[error]\n"
+        )
+        excerpt = ci_evidence.extract(text)
+        self.assertIn("empty receipt", excerpt)
+        self.assertIn("test_child_and_concurrent_local_context_on_windows", excerpt)
+        self.assertNotIn("never-include-this", excerpt)
+        self.assertNotIn("extra noise", excerpt)
+
+    def test_history_distinguishes_no_execution_from_the_same_jobs_base_result(self):
+        item = ci.tracking(run(run_attempt=2))
+        with patch.object(ci_evidence, "get", side_effect=[
+            {"jobs": []}, {"workflow_runs": [run(id=20)]},
+            {"jobs": [{"name": "windows", "conclusion": "success"}, {"name": "linux", "conclusion": "failure"}]},
+            None, None,
+        ]):
+            rows = ci_evidence.history("repos/owner/repo", item, [{"name": "windows"}], MERGE, "main", 100)
+        self.assertEqual(rows[0]["matching_jobs"], [])
+        self.assertEqual(rows[1]["source"], "pinned base")
+        self.assertEqual(rows[1]["matching_jobs"], [{"name": "windows", "conclusion": "success"}])
+
+    def test_human_retry_waits_for_new_attempt_and_checks_actual_job_success(self):
+        failed = run(conclusion="failure")
+        job = {"name": "windows", "id": 44, "conclusion": "failure", "steps": [{"name": "tests", "conclusion": "failure"}]}
+        with patch.object(ci, "read_pr", return_value=PR), patch.object(ci, "discover", return_value=[failed]), \
+                patch.object(ci, "command") as automatic, patch.object(ci, "inspect_checks", return_value=CHECKS), \
+                patch.object(ci, "query", return_value=failed), patch.object(ci, "attempt_jobs", return_value=[job]):
+            start = ci.start("owner/repo", "1", SHA, defer_failures=True)
+            result = ci.wait("owner/repo", "1", SHA, start)
+        automatic.assert_not_called()
+        self.assertEqual(result["findings"][0]["actions"]["jobs"][0]["steps"], ["tests"])
+        with patch.object(ci_retry.ci, "read_pr", return_value=PR), \
+                patch.object(ci_retry.ci, "discover", return_value=[failed]), \
+                patch.object(ci_retry, "query", return_value=failed), \
+                patch.object(ci_retry, "command", return_value=subprocess.CompletedProcess([], 0)) as post:
+            next_start = ci_retry.retry("owner/repo", "1", SHA, start, result["findings"], {"retry": [10], "saved": {}})
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], ["api", "repos/owner/repo/actions/runs/10/rerun-failed-jobs", "--method", "POST"])
+        self.assertEqual(next_start["runs"][0]["expected_attempt"], 2)
+        for conclusion in ("success", "skipped"):
+            with patch.object(ci, "read_pr", return_value=PR), patch.object(ci, "discover", return_value=[failed]), \
+                    patch.object(ci, "inspect_checks", return_value=CHECKS), patch.object(ci.time, "sleep") as sleep, \
+                    patch.object(ci, "query", side_effect=[failed, run(run_attempt=2)]), \
+                    patch.object(ci, "attempt_jobs", return_value=[dict(job, conclusion=conclusion)]):
+                final = ci.wait("owner/repo", "1", SHA, next_start)
+            sleep.assert_called_once()
+            self.assertEqual(bool(final["findings"]), conclusion != "success")
+
+    def test_wrong_head_unselected_or_superseded_attempt_never_posts(self):
+        failed = run(conclusion="failure")
+        findings = [{"actions": {**ci.tracking(failed), "jobs": [{"name": "windows"}]}}]
+        for head, selected, latest in ((MERGE, 10, failed), (SHA, 11, failed),
+                                       (SHA, 10, run(run_attempt=2)), (SHA, 10, run())):
+            with self.subTest(head=head, selected=selected, latest=latest), \
+                    patch.object(ci_retry.ci, "read_pr", return_value=PR), \
+                    patch.object(ci_retry.ci, "discover", return_value=[failed]), \
+                    patch.object(ci_retry, "query", return_value=latest), patch.object(ci_retry, "command") as post:
+                with self.assertRaises(ci.QueryError):
+                    ci_retry.retry("owner/repo", "1", head, start_data(ci.tracking(failed)), findings,
+                                   {"retry": [selected], "saved": {}})
+                post.assert_not_called()
 
 
 class DiscoveryTests(unittest.TestCase):

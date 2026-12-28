@@ -24,6 +24,50 @@ class FollowupQuestionsTests(unittest.TestCase):
     def build(self, **payload):
         return self.execute("build_followup_questions.py", payload)
 
+    def test_diagnosis_and_retry_keep_other_answers_and_only_ask_about_new_failures(self):
+        failed = dict(CI_FINDING, actions={"id": 10, "expected_attempt": 2})
+        report = {"key": "10:2", "cause": "test", "relationship": "likely related", "confidence": "medium",
+                  "evidence": "Windows test_read raised EOFError during teardown.", "action": "Check the join."}
+        code = {"severity": "BLOCKING", "title": "Code", "body": "Race", "actions": failed["actions"]}
+        for script, payload in (("build_questions.py", {"code_findings": [code]}),
+                                ("build_followup_questions.py", {"new_items": [code]})):
+            with self.subTest(script=script):
+                original = self.execute(script, dict(payload, ci_findings=[failed, CI_FINDING], reports=[report]))
+                first, second, third = original["questions"]
+                self.assertNotIn("Rerun failed jobs", first["choices"])
+                self.assertNotIn("Rerun failed jobs", third["choices"])
+                self.assertIn("Rerun failed jobs", second["choices"])
+                self.assertIn("EOFError", second["hint"])
+                self.assertIn("Check the join.", second["hint"])
+                answers = [{"id": first["id"], "answer": "Use an example"},
+                           {"id": second["id"], "answer": "Rerun failed jobs"},
+                           {"id": third["id"], "answer": "Do not post"}]
+                retry = self.execute("apply_triage.py", {"findings": original["findings"], "items": answers})
+                self.assertEqual(retry["retry"], [10])
+                self.assertNotIn("approved", retry)
+                for again in (False, True):
+                    current = [CI_FINDING]
+                    if again:
+                        current.append(dict(failed, actions={"id": 10, "expected_attempt": 3}))
+                    result = self.execute(script, dict(payload, ci_findings=current, reports=[report], saved=retry["saved"]))
+                    self.assertEqual(result["question_count"], int(again))
+                    if again:
+                        question, = result["questions"]
+                        self.assertNotIn("Rerun failed jobs", question["choices"])
+                        self.assertNotIn("EOFError", question["hint"])
+                    applied = self.execute("apply_triage.py", {"findings": result["findings"], "items": []})
+                    self.assertEqual(applied["dropped_count"], 1)
+                    self.assertEqual(applied["approved_count"], 1 + int(again))
+                    self.assertEqual(applied["approved"][0]["guidance"], "Use an example")
+
+    def test_bad_diagnoses_cannot_remove_or_downgrade_the_ci_blocker(self):
+        failed = dict(CI_FINDING, actions={"id": 10, "expected_attempt": 2})
+        for reports in (None, [], ["broken"], [{"key": "10:2", "severity": "RECOMMENDED", "cause": "flaky"}]):
+            result = self.build(ci_findings=[failed], reports=reports)
+            finding, = result["findings"]
+            self.assertEqual(finding["severity"], "BLOCKING")
+            self.assertEqual(finding["body"], CI_FINDING["body"])
+
     def test_ci_failure_survives_all_prior_points_addressed(self):
         result = self.build(
             items=[{"source_id": "p1", "status": "addressed", "title": "Prior bug"}],

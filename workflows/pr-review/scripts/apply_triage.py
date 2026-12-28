@@ -8,9 +8,9 @@ it impossible rather than discouraged, and it is the same reason
 `build_questions` is a script: the guarantees the human relies on do not belong
 in a prompt.
 
-Answers join to findings on `id`. The outcomes are the three choices plus the
-free-text path, so anything that is not one of the three known choices is
-treated as the human's own wording instruction and travels with the finding.
+Answers join to findings on `id`. Eligible CI findings offer a failed-job
+retry in addition to the usual choices. Free text travels with the finding
+as the human's own wording instruction.
 The choice strings come from `triage_choices.py`, so this and the two question
 builders cannot disagree about what an answer meant.
 
@@ -32,7 +32,7 @@ Usage:
 
 Output:
     ok, error, approved, approved_count, dropped_count, blocking_count,
-    recommended_count, reclassified_count, anchored_count
+    recommended_count, reclassified_count, anchored_count; or ok, retry, saved
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from triage_choices import (
     BLOCKING,
     DO_NOT_POST,
     POST_AS_IS,
+    RERUN,
     RESEVERITY,
 )
 
@@ -115,6 +116,19 @@ def main() -> None:
         ids.add(finding["id"])
 
     decisions = decisions_from(parsed.get("items"))
+
+    retry, saved = [], {}
+    for finding in findings:
+        answer = finding.pop("saved_answer", decisions.get(finding["id"], POST_AS_IS))
+        decisions[finding["id"]] = answer
+        key = finding.pop("ci_key", finding["id"])
+        run = finding.pop("retry_run", None)
+        if run and answer == RERUN and finding.get("source_type") == "ci":
+            retry.append(run)
+        else:
+            saved[key] = {"answer": answer, "body": finding["body"], "suggestion": finding.get("suggestion", "")}
+    if retry:
+        emit({"ok": True, "retry": retry, "saved": saved})
 
     approved: list[dict[str, object]] = []
     dropped = 0

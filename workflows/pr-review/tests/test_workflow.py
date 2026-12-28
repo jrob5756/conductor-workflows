@@ -116,7 +116,7 @@ class WorkflowRoutingTests(unittest.TestCase):
 
     def test_every_github_script_uses_the_same_pinned_identity(self):
         scripts = {
-            "pr_resolver.py", "pr_worktree.py", "prior_review.py", "ci.py",
+            "pr_resolver.py", "pr_worktree.py", "prior_review.py", "ci.py", "ci_evidence.py", "ci_retry.py",
             "post_review.py", "merge_readiness.py", "merge_pr.py",
             "conflict_check.py", "request_rebase.py", "push_resolution.py",
         }
@@ -134,7 +134,7 @@ class WorkflowRoutingTests(unittest.TestCase):
             for field in ("host", "gh_user", "auth_source"):
                 self.assertIn(f"bootstrap.output.{field}", agent["input"], name)
         self.assertEqual(set(checked), {
-            "pr_resolver", "pr_worktree", "prior_review", "ci_start", "ci_wait",
+            "pr_resolver", "pr_worktree", "prior_review", "ci_start", "ci_wait", "ci_evidence", "ci_retry",
             "post_review", "post_followup_review", "post_approval", "post_note",
             "merge_readiness", "merge_pr",
             "conflict_check", "request_rebase", "push_resolution",
@@ -218,6 +218,32 @@ class WorkflowRoutingTests(unittest.TestCase):
             self.route("ci_wait", {"ok": True}, code_review={"output": {}}, **context),
             "build_questions",
         )
+
+    def test_failed_actions_only_take_the_advisory_path_and_retries_never_repeat_review(self):
+        import json
+
+        for followup in (False, True):
+            ctx = {} if followup else {"code_review": {"output": {"findings": []}}}
+            builder = "build_followup_questions" if followup else "build_questions"
+            apply = "apply_followup_triage" if followup else "apply_triage"
+            self.assertEqual(self.route("ci_wait", {"ok": True, "findings": []}, **ctx), builder)
+            self.assertEqual(self.route("ci_wait", {"ok": True, "findings": [{"title": "External"}]}, **ctx), builder)
+            self.assertEqual(self.route("ci_wait", {"ok": True, "findings": [{"actions": {"id": 11}}]}, **ctx), "ci_evidence")
+            self.assertEqual(self.route("ci_evidence", {"ok": True}), "ci_diagnosis")
+            fallback = self.agents["ci_diagnosis"]["on_failure"]["to"]
+            self.assertEqual(self.route("ci_evidence", {"ok": False}), fallback)
+            self.assertEqual(self.route(fallback, {}, **ctx), builder)
+            self.assertEqual(self.route(apply, {"ok": True, "retry": [11]}), "ci_retry")
+            self.assertEqual(self.route("ci_retry", {"ok": True}), "ci_wait")
+            self.assertEqual(self.route("ci_retry", {"ok": False}), "cleanup")
+            self.assertEqual(self.route(builder, {"ok": True, "rechecked": True, "question_count": 0}), apply)
+            context = {apply: {"output": {"retry": [11]}}, "ci_start": {"output": {"runs": []}},
+                       "ci_wait": {"output": {"findings": [{"actions": {"id": 11}}]}}}
+            args = json.loads(self.jinja.from_string(self.agents["ci_retry"]["stdin"]).render(**context))
+            self.assertEqual(args["decisions"]["retry"], [11])
+        template = self.jinja.from_string(self.agents["ci_wait"]["stdin"])
+        self.assertEqual(json.loads(template.render(ci_start={"output": 1}, ci_retry={"output": 2})), 2)
+        self.assertEqual(self.route("cleanup_report", {}, ci_retry={"output": {"ok": False}}), "ci_failed")
 
     def test_followup_ci_findings_bypass_model_and_prevent_clear_route(self):
         import json

@@ -180,12 +180,29 @@ token) takes precedence and is never silently replaced by a stored credential.
 Changing that environment token requires a new run.
 
 Repository write permission is a preflight check, not a guarantee of token scopes
-or organization policy. If GitHub rejects a CI approval/rerun with an authorization
+or organization policy. If GitHub rejects a fork CI approval with an authorization
 error, the workflow pauses **before code review**. Restore the selected account's
 access and retry CI, or stop and clean up. Retrying does not switch identities,
 and it reuses already passing/running CI. Actual test failures still become
 blocking review findings. Permission changes after review begins can still make
 later operations fail; publication never blindly retries an uncertain write.
+
+On both first and follow-up reviews, failed GitHub Actions jobs get a diagnosis
+before triage. A tool-free agent compares bounded failure excerpts and changed
+files with matching jobs in GitHub's attempt and branch history. It separates
+the likely cause from whether the PR contributed, states confidence and suggests
+a next step. No matching jobs (for example, an approval-only attempt) do not
+count as a test run. Missing evidence or a failed diagnosis never clears CI.
+Passing CI makes no diagnosis call.
+
+Choose **Rerun failed jobs** on one or more eligible findings instead of
+posting them. After you finish triage, the workflow rechecks the open PR,
+commit and run attempts, then asks GitHub to rerun only those runs' failed
+jobs and dependents. It waits for the new attempts and checks CI again without
+repeating code review. Unchanged decisions are kept. Only new or changed
+failures need another decision, and a clean retry still leaves approval to
+you. There is one retry round per review. External checks and missing or
+unverifiable runs cannot be retried here.
 
 GitHub runs no `pull_request` CI on a branch that conflicts with its base, so the
 workflow checks for conflicts right after checkout, before any review or CI. A
