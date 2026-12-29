@@ -15,11 +15,12 @@
 #   poll (script)             scan event logs:
 #     │                         finished runs: failed steps, MCP failures,
 #     │                         schema repairs, possible loops, tool loops,
-#     │                         cost outliers, engine tracebacks
+#     │                         cost outliers (report only), engine tracebacks
 #     │                         live runs: stalls and tool loops
 #     │                         dead runs: crashes
 #     │                       fingerprint each problem; recurrences only bump
-#     │                       a counter, new problems join the queue. Cases
+#     │                       a counter. Cost notices go to the pass summary;
+#     │                       other new problems join the queue. Cases
 #     │                       whose run-issue run ended without a decision
 #     │                       are queued again (once), and so are cases a
 #     │                       supervisor judged engine bugs (see README).
@@ -79,9 +80,8 @@
 # Persistence
 #   State lives outside any checkout at ~/.conductor/run-monitor/state.json:
 #   runs already read, every fingerprint with its status (queued, analyzing
-#   in a run-issue run, filed, dismissed, skipped, muted, blocked), the queue,
-#   and per-step cost
-#   baselines. Case files (the redacted bundle; the removed values, deleted
+#   in a run-issue run, reported, filed, dismissed, skipped, muted, blocked),
+#   the queue, and per-step cost baselines. Case files (the redacted bundle; the removed values, deleted
 #   once the case closes) sit beside it under cases/, readable only by you.
 #   Every pass starts from the saved state; run-issue runs carry on
 #   independently and close their cases in the same state file.
@@ -112,7 +112,7 @@
 
 workflow:
   name: run-monitor
-  description: Watches local Conductor runs with token-free scripts, detecting failures, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. New problems are fingerprinted, redacted and analyzed by an agent, which drafts a generic issue for engine bugs (microsoft/conductor) or bugs in this registry's workflows. A leak check blocks personal or local data and a human approves every issue before it is filed.
+  description: Watches local Conductor runs for failures, loops, stalls, crashes, schema repairs and engine tracebacks. Reports cost outliers without model calls. Other new problems are fingerprinted, redacted and triaged for possible GitHub issues, with a leak check and human approval by default.
   version: "1.0.0"
   entry_point: bootstrap
 
@@ -134,7 +134,7 @@ workflow:
       type: number
       required: false
       default: 3
-      description: Flag a step that costs this many times its median over earlier runs (0 disables).
+      description: Report a step costing this many times its median in the summary and findings, without queuing it for analysis (0 disables).
     min_outlier_cost:
       type: number
       required: false
@@ -267,7 +267,7 @@ agents:
     reason: "{{ bootstrap.output.error }}"
 
   - name: poll
-    description: Scans Conductor event logs for problems and queues each new fingerprint
+    description: Reports cost outliers and queues new problems detected in Conductor event logs
     type: script
     command: python3
     timeout: 1800

@@ -134,6 +134,22 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(route("build", {"ok": True}), "open_pr")
         self.assertEqual(route("build", {"ok": False}, dry_run=True), "failed")
 
+    def test_only_the_auditor_is_skipped_on_a_cache_hit(self):
+        self.assertEqual(route("prepare", {"ok": True}), "audit_input")
+        self.assertEqual(route("audit_input", {"ok": False}), "failed")
+        self.assertEqual(route("audit_input", {"ok": True, "cache_hit": False}), "auditor")
+        self.assertEqual(route("auditor", {}), "apply_audit")
+        self.assertEqual(route("audit_input", {"ok": True, "cache_hit": True}), "apply_audit")
+        self.assertEqual(route("apply_audit", {"ok": False}), "failed")
+        self.assertEqual(route("apply_audit", {"ok": True}), "build")
+        context = {"release_state": {"output": {}}, "workflow": {"input": {"dry_run": False}},
+                   "audit_input": {"output": {"cached": {"notes": ["cached"]}, "cache_hit": True,
+                                              "key": "k", "evidence": {}}}}
+        self.assertEqual(json.loads(render(AGENTS["apply_audit"]["stdin"], **context))["proposal"],
+                         {"notes": ["cached"]})
+        self.assertEqual(render(AGENTS["open_pr"]["args"][-1], apply_audit={"output": {"audit": "all"}}),
+                         '{"audit": "all"}')
+
     def test_only_the_ci_verified_head_is_merged(self):
         pr = {"open_pr": {"output": {"head_sha": "a" * 40}}}
         self.assertEqual(route("ci_wait", {"passed": True, "head_sha": "a" * 40}, **pr), "merge_tag")
@@ -148,6 +164,7 @@ class RoutingTests(unittest.TestCase):
         agents = [a["name"] for a in WORKFLOW["agents"] if a.get("type") is None]
         self.assertEqual(agents, ["auditor"])
         self.assertEqual(AGENTS["auditor"]["working_dir"], "{{ release_state.output.worktree_path }}")
+        self.assertEqual(set(AGENTS["auditor"]["tools"]), {"view", "grep", "glob"})
 
 
 class PrepareTests(unittest.TestCase):

@@ -191,6 +191,22 @@ class BootstrapTests(unittest.TestCase):
 
 
 class IssueRunTests(unittest.TestCase):
+    def test_old_cost_backlog_and_lost_analysis_are_not_dispatched(self):
+        state = empty_state()
+        state["queue"] = ["cost", "failure"]
+        state["signatures"] = {
+            "failure": {"kind": "step_failed", "status": "queued"},
+            "cost": {"kind": "cost_outlier", "status": "queued"},
+            "lost": {"kind": "cost_outlier", "status": "analyzing", "run_id": "old"},
+            "live": {"kind": "cost_outlier", "status": "analyzing", "run_id": "active"},
+        }
+        count, _ = poll.reconcile_issue_runs(state, utc_now(), alive=lambda run: run == "active")
+        self.assertEqual(count, 1)
+        self.assertEqual(state["queue"], ["failure"])
+        self.assertEqual(state["signatures"]["live"]["status"], "analyzing")
+        for fp in ("cost", "lost"):
+            self.assertEqual(state["signatures"][fp]["status"], "reported")
+
     def test_lost_issue_runs_are_requeued_once_then_parked(self):
         from datetime import timedelta
         from common import to_iso, utc_now
@@ -273,6 +289,7 @@ class IssueRunTests(unittest.TestCase):
                          runner=lambda command, **kwargs: calls.append(command) or Proc())
             saved = load_state(state_path)
         self.assertEqual(len(calls), 2)
+        self.assertEqual(result["child_run_ids"], ["0a1b2c3d", "0a1b2c3d"])
         self.assertIn("fingerprint=fp2", calls[0])
         self.assertIn("fingerprint=fp3", calls[1])
         self.assertIn("decision_model=dm", calls[0], "run-issue uses the monitor's decision model")
@@ -308,6 +325,40 @@ class PassTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["dispatch_ready"])
         self.assertNotIn("should_stop", result)
+
+    @mock.patch.object(poll, "registered_runs", return_value={})
+    @mock.patch.object(poll, "supervisor_state", return_value={})
+    def test_cost_notices_reach_the_pass_summary_but_only_failures_queue(self, _supervisor, _runs):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            state = empty_state()
+            state["baselines"]["demo::plan"] = [1.0] * 5
+            poll.save_state(path, state)
+            cfg = {"state_file": str(path), "log_dir": tmp, "catch_up": True,
+                   "cost_outlier_factor": 3, "min_outlier_cost": 1, "baseline_samples": 5}
+            cost = ("agent_completed", {"agent_name": "plan", "cost_usd": 9.0})
+            write_log(Path(tmp), [cost, ("workflow_completed", {})])
+            preview = self.run_main({**cfg, "dry_run": True})
+            self.assertFalse(preview["dispatch_ready"])
+            self.assertEqual(poll.load_state(path), state)
+            result = self.run_main(cfg)
+            self.assertFalse(result["dispatch_ready"])
+            self.assertEqual(result["health"]["status"], "ok")
+            self.assertIn("demo / plan (run abcd1234): $9.00 vs $1.00 median", result["summary"])
+            [notice] = result["new_findings"]
+            self.assertEqual((notice["status"], notice["run_id"], notice["cost_usd"],
+                              notice["median_usd"], notice["samples"]), ("reported", "abcd1234", 9, 1, 5))
+            self.assertEqual(self.run_main(cfg)["new_findings"], [])
+
+            write_log(Path(tmp), [cost, *FAILED], name="second.events.jsonl")
+            result = self.run_main(cfg)
+            self.assertTrue(result["dispatch_ready"])
+            self.assertEqual(result["queued"], 1)
+            self.assertIn("Cost notice", result["summary"])
+            saved = poll.load_state(path)
+            [queued] = saved["queue"]
+            self.assertEqual(saved["signatures"][queued]["kind"], "step_failed")
+            self.assertEqual(saved["signatures"][notice["fingerprint"]]["count"], 2)
 
     def test_a_failed_scan_fails_the_pass_and_counts_the_error(self):
         with tempfile.TemporaryDirectory() as tmp:

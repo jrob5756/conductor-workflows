@@ -26,7 +26,7 @@ Three endpoints are needed because GitHub files those three in three places:
 
     pulls/N/reviews     the review summaries, with the commit each was
                         submitted against — which is what makes
-                        `git diff <commit>...HEAD` mean "since I looked"
+                        `git diff <commit>..HEAD` mean "since I looked"
     pulls/N/comments    every inline comment on the diff, mine and the
                         replies to mine
     issues/N/comments   the conversation tab

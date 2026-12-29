@@ -172,6 +172,7 @@ def launch_all(cfg: dict, picked: list[dict], answers: dict, runner=subprocess.r
     cap = int(cfg.get("max_open_issues") or 0)
     model = str(cfg.get("decision_model") or "")
     launched, dismissed, errors = [], [], []
+    child_run_ids = []
     waiting = []
     for case in picked:
         reason = "" if case.get("handoff") else closes(case, verdict_from(answers.get(case["fp"]) or {}, model))
@@ -206,10 +207,12 @@ def launch_all(cfg: dict, picked: list[dict], answers: dict, runner=subprocess.r
             state["history"].append({"at": to_iso(utc_now()), "fingerprint": case["fp"], "outcome": "issue_run_started",
                                      "run_id": started["run_id"]})
             save_state(state_path, state)
+        if started["run_id"]:
+            child_run_ids.append(started["run_id"])
         launched.append(f"{case['kind']} in {case['workflow_label']} → {started['dashboard_url'] or started['run_id']}")
     for case in reversed(waiting):
         requeue(state_path, case["fp"])
-    return {"launched": launched, "dismissed": dismissed, "errors": errors}
+    return {"launched": launched, "child_run_ids": child_run_ids, "dismissed": dismissed, "errors": errors}
 
 
 def main(runner=subprocess.run) -> None:
@@ -231,6 +234,7 @@ def main(runner=subprocess.run) -> None:
     emit({
         "ok": not errors,
         "launched": launched,
+        "child_run_ids": result["child_run_ids"],
         "already_filed": closed,
         "dismissed": dismissed,
         "open_issues": open_issue_runs(state),

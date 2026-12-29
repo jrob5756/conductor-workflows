@@ -47,6 +47,7 @@ LAUNCH_GRACE_SECONDS = 180
 # Cases whose run-issue run ended without a decision this many times are parked.
 MAX_ISSUE_RUNS = 2
 MAX_OCCURRENCES = 5
+MAX_COST_NOTICES = 5
 # Statuses that a recurrence puts back in the queue. Everything else (queued,
 # analyzing, filed, dismissed, muted, blocked) only bumps the counter.
 REQUEUE_ON_RECURRENCE = ("new", "skipped", "error")
@@ -90,6 +91,11 @@ def record_occurrence(state: dict, occ: dict, now_iso: str, *, queue: bool) -> t
     if occ["run_key"] not in sig["runs"]:
         sig["runs"] = (sig["runs"] + [occ["run_key"]])[-50:]
     sig["occurrences"] = (sig["occurrences"] + [occ])[-MAX_OCCURRENCES:]
+    # Failures and loops have their own fingerprints, even in the same run.
+    if occ["kind"] == "cost_outlier":
+        if sig["status"] in REQUEUE_ON_RECURRENCE:
+            sig["status"] = "reported"
+        return fp, False
     queued = False
     if queue and sig["status"] in REQUEUE_ON_RECURRENCE:
         sig["status"] = "queued"
@@ -158,7 +164,18 @@ def summarize(found: list[dict], queued: int, waiting: int) -> str:
     for occ in found:
         kinds[occ["kind"]] = kinds.get(occ["kind"], 0) + 1
     detail = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items()))
-    return f"{len(found)} new occurrence(s) ({detail}); {queued} newly queued, {waiting} waiting."
+    lines = [f"{len(found)} new occurrence(s) ({detail}); {queued} newly queued, {waiting} waiting."]
+    costs = [occ for occ in found if occ["kind"] == "cost_outlier"]
+    costs.sort(key=lambda occ: occ["details"]["cost_usd"], reverse=True)
+    for occ in costs[:MAX_COST_NOTICES]:
+        data = occ["details"]
+        step = " ".join(f"{occ['workflow']} / {occ['step']}".split())[:120]
+        run = f" (run {occ['run_id'][:64]})" if occ.get("run_id") else ""
+        lines.append(f"Cost notice: {step}{run}: ${data['cost_usd']:.2f} vs ${data['median_usd']:.2f} "
+                     f"median over {data['samples']} prior samples.")
+    if len(costs) > MAX_COST_NOTICES:
+        lines.append(f"{len(costs) - MAX_COST_NOTICES} more cost notice(s) in findings.")
+    return "\n".join(lines)
 
 
 def reconcile_issue_runs(state: dict, now, alive=run_alive) -> tuple[int, list[str]]:
@@ -172,7 +189,10 @@ def reconcile_issue_runs(state: dict, now, alive=run_alive) -> tuple[int, list[s
         if young or (sig.get("run_id") and alive(str(sig["run_id"]))):
             open_runs += 1
             continue
-        if int(sig.get("spawns") or 0) >= MAX_ISSUE_RUNS:
+        if sig.get("kind") == "cost_outlier":
+            sig["status"] = "reported"
+            notes.append(f"{fp} cost notice retained; lost investigation not retried")
+        elif int(sig.get("spawns") or 0) >= MAX_ISSUE_RUNS:
             sig.update(status="error", reason=f"run-issue ended {sig.get('spawns')} times without a decision")
             notes.append(f"{fp} parked: its run-issue run ended without a decision twice")
         else:
@@ -182,6 +202,14 @@ def reconcile_issue_runs(state: dict, now, alive=run_alive) -> tuple[int, list[s
             notes.append(f"{fp} requeued: its run-issue run ended without a decision")
         state["history"].append({"at": to_iso(now), "fingerprint": fp, "outcome": "issue_run_lost",
                                  "run_id": sig.get("run_id", "")})
+    # Drain old cost-only backlog without disturbing live investigations.
+    for fp in list(state["queue"]):
+        sig = state["signatures"].get(fp, {})
+        if sig.get("kind") == "cost_outlier":
+            state["queue"].remove(fp)
+            if sig.get("status") == "queued":
+                sig["status"] = "reported"
+                notes.append(f"{fp} cost outlier recorded without further investigation")
     return open_runs, notes
 
 
@@ -242,9 +270,13 @@ def main() -> None:
             for occ in found:
                 fp, was_queued = record_occurrence(state, occ, now_iso, queue=not dry_run)
                 queued += was_queued
-                findings.append({"fingerprint": fp, "kind": occ["kind"], "workflow": occ["workflow"],
-                                 "step": occ["step"], "error_type": occ["error_type"],
-                                 "status": state["signatures"][fp]["status"]})
+                finding = {"fingerprint": fp, "kind": occ["kind"], "workflow": occ["workflow"],
+                           "step": occ["step"], "error_type": occ["error_type"],
+                           "status": state["signatures"][fp]["status"]}
+                if occ["kind"] == "cost_outlier":
+                    finding.update(run_id=occ["run_id"], cost_usd=occ["details"]["cost_usd"],
+                                   median_usd=occ["details"]["median_usd"], samples=occ["details"]["samples"])
+                findings.append(finding)
             handed = adopt_handoffs(state, supervisor_state().get("handoffs") or {}, utc_now()) if not dry_run else []
             state["initialized_at"] = state["initialized_at"] or now_iso
             state["last_poll_at"] = now_iso

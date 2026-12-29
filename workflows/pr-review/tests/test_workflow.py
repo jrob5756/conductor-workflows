@@ -123,7 +123,9 @@ class WorkflowRoutingTests(unittest.TestCase):
         checked = []
         for name, agent in self.agents.items():
             args = agent.get("args", [])
-            if not any(any(argument.endswith("/" + script) for script in scripts) for argument in args):
+            if name != "concept_evidence" and not any(
+                any(argument.endswith("/" + script) for script in scripts) for argument in args
+            ):
                 continue
             checked.append(name)
             self.assertEqual(args[:4], [
@@ -134,7 +136,7 @@ class WorkflowRoutingTests(unittest.TestCase):
             for field in ("host", "gh_user", "auth_source"):
                 self.assertIn(f"bootstrap.output.{field}", agent["input"], name)
         self.assertEqual(set(checked), {
-            "pr_resolver", "pr_worktree", "prior_review", "ci_start", "ci_wait", "ci_evidence", "ci_retry",
+            "pr_resolver", "pr_worktree", "prior_review", "concept_evidence", "ci_start", "ci_wait", "ci_evidence", "ci_retry",
             "post_review", "post_followup_review", "post_approval", "post_note",
             "merge_readiness", "merge_pr",
             "conflict_check", "request_rebase", "push_resolution",
@@ -156,7 +158,7 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual([option["route"] for option in gate["options"]], ["cleanup", "ci_start"])
         self.assertNotIn("code_review", [option["route"] for option in gate["options"]])
         self.assertEqual(
-            self.route("ci_start", {"ok": True, "auth_error": False}, **self.FOLLOWUP), "followup_review",
+            self.route("ci_start", {"ok": True, "auth_error": False}, **self.FOLLOWUP), "followup_evidence",
         )
 
     def test_pr_endpoint_and_wrapper_authentication_errors_reach_retry_gate(self):
@@ -195,7 +197,8 @@ class WorkflowRoutingTests(unittest.TestCase):
 
     def test_followup_always_starts_and_waits_for_ci(self):
         self.assertEqual(self.route("select_review", {"followup": True}, **self.MODEL), "ci_start")
-        self.assertEqual(self.route("ci_start", {"ok": True}, **self.FOLLOWUP), "followup_review")
+        self.assertEqual(self.route("ci_start", {"ok": True}, **self.FOLLOWUP), "followup_evidence")
+        self.assertEqual(self.route("followup_evidence", {}), "followup_review")
         self.assertEqual(self.route("ci_start", {"ok": False}), "cleanup")
         self.assertEqual(self.route("followup_review", {"items": []}), "ci_wait")
         self.assertEqual(self.route("ci_wait", {"ok": True}), "build_followup_questions")
@@ -206,7 +209,8 @@ class WorkflowRoutingTests(unittest.TestCase):
     def test_followup_escalation_runs_ci_again_on_full_review_path(self):
         option = next(option for option in self.agents["followup_clear_gate"]["options"]
                       if option["value"] == "full_review")
-        self.assertEqual(option["route"], "concept_review")
+        self.assertEqual(option["route"], "concept_evidence")
+        self.assertEqual(self.route("concept_evidence", {}), "concept_review")
         context = {"followup_review": {"output": {}}, "concept_review": {"output": {}}, **self.FOLLOWUP}
         self.assertEqual(
             self.route("concept_review", {"blocking": [], "verdict": "good_addition"}, **context),
@@ -375,18 +379,38 @@ class WorkflowRoutingTests(unittest.TestCase):
         for model in ("", "  "):
             with self.subTest(model=model):
                 context = {"workflow": {"input": {"decision_model": model}}}
-                self.assertEqual(self.route("select_review", {"followup": False}, **context), "concept_review")
+                self.assertEqual(self.route("select_review", {"followup": False}, **context), "concept_evidence")
                 self.assertEqual(self.route("select_review", {"followup": True}, **context), "ci_start")
         self.assertEqual(self.route("select_review", {"followup": True}, **self.MODEL), "ci_start")
         self.assertEqual(self.route("pr_facts", {"ok": True}), "classify_pr")
-        self.assertEqual(self.route("pr_facts", {"ok": False}), "concept_review")
+        self.assertEqual(self.route("pr_facts", {"ok": False}), "concept_evidence")
         self.assertEqual(self.route("classify_pr", {"ok": False, "error_kind": "notEnabled"}), "concept_skip")
         self.assertEqual(self.route("concept_skip", {"skip": True}), "ci_start")
-        self.assertEqual(self.route("concept_skip", {"skip": False}), "concept_review")
+        self.assertEqual(self.route("concept_skip", {"skip": False}), "concept_evidence")
         self.assertEqual(self.document["workflow"]["input"]["decision_model"]["default"], "microsoft-decision-1-1")
         # The follow-up's escape to a full review never asks the decision model.
         option = next(o for o in self.agents["followup_clear_gate"]["options"] if o["value"] == "full_review")
-        self.assertEqual(option["route"], "concept_review")
+        self.assertEqual(option["route"], "concept_evidence")
+
+    def test_prepared_review_models_effort_and_fallback(self):
+        import json
+
+        shared = {"pr_worktree.output.worktree_path": "/repo", "pr_worktree.output.base_sha": "b" * 40,
+                  "pr_worktree.output.head_sha": "a" * 40, "pr_resolver.output.pr_body": 'A "quoted" change'}
+        concept = self.render_declared("concept_evidence", "stdin", {**shared, "bootstrap.output.name_with_owner": "o/r"})
+        self.assertNotIn("prior", json.loads(concept))
+        prior = {"last_review_commit": "c" * 40, "items_dropped": 0, "thread_error": "", "prior_items": [{"id": "p1"}]}
+        data = {**shared, **{f"prior_review.output.{k}": v for k, v in prior.items()}}
+        self.assertEqual(json.loads(self.render_declared("followup_evidence", "stdin", data))["prior"], prior)
+        for stage in ("concept", "followup"):
+            name = stage + "_review"
+            for output in ({"model": "gpt-6.2-sol"}, {"model": "gpt-6.3-astra"}, {"auth_error": True}):
+                inputs = {stage + "_evidence.output": output}
+                model = self.render_declared(name, "model", inputs)
+                self.assertEqual(model, output.get("model", "gpt-6.3-astra"))
+                effort = self.jinja.from_string(self.agents[name]["reasoning"]["effort"]).render(
+                    **{stage + "_evidence": {"output": output}})
+                self.assertEqual(effort, "medium" if stage == "concept" and model == "gpt-6.2-sol" else "high")
 
     def test_skipped_concept_review_continues_as_a_first_pass(self):
         first_pass = {"select_review": {"output": {"followup": False}}}

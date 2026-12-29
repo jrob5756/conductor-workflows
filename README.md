@@ -10,7 +10,7 @@ Public workflow registry for [Conductor](https://github.com/microsoft/conductor)
 | `document-review` | Review-only scoring of a markdown document on technical accuracy and readability, with threshold short-circuit |
 | `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. A PR that conflicts with its base pauses before review to ask the author to resolve it, resolve it here with a verified merge commit, or review anyway. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded |
 | `run-issue` | Analyze one problem `run-monitor` found, from redacted evidence only, and draft a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data and a human gate decides whether it is filed. `run-monitor` launches one per case in the background |
-| `run-monitor` | Watch local Conductor runs with token-free scripts for failed steps, loops, stalls, crashes, schema repairs, engine tracebacks and cost outliers. Each new problem is fingerprinted and redacted. A decision model closes clear environment problems and noise, and every other case goes to a detached `run-issue` run that drafts a privacy-safe issue and waits at its own gate, so the monitor keeps watching |
+| `run-monitor` | Watch local Conductor runs for failed steps, loops, stalls, crashes, schema repairs and engine tracebacks. Report cost outliers without model calls. A decision model filters other new problems before `run-issue` investigates them in the background |
 | `sdd-design` | Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan) |
 | `sdd-plan` | Solution design + implementation plan with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge. Optional `design` input switches it to plan-only mode, consuming an existing design document (e.g. one produced by `sdd-design`) |
 | `sdd-implement` | Implement a plan epic-by-epic in an isolated git worktree, with epic-level and plan-level review. The coder, fixers, and reviewers can ask human questions when the plan or code cannot settle a decision |
@@ -28,6 +28,24 @@ conductor registry list public
 # Run a workflow
 conductor run sdd-plan --input goal="Design a caching layer"
 ```
+
+### Release retries
+
+`conductor-release` checks the offline lock and previews the changelog before
+starting GPT-6.2 Sol. A publishing run also checks Git identity, GitHub write
+access and a dry-run push. `dry_run=true` never attempts a push.
+
+Python gathers commit, PR, diff and fragment evidence. The read-only auditor
+proposes edits, which Python checks against every commit and applies only to
+`changelog.d/`. An exact retry restores that proposal in a fresh worktree
+and returns `audit_reused: true`. The previous tag, target commit, release
+version, evidence, workflow and audit script must match. The build, CI,
+merge, tag and publication checks are not cached.
+
+The last validated proposal lives in `conductor-release-audit.json` under
+`git rev-parse --git-common-dir`. Dry runs use `conductor-release-preview.json`
+instead. Removing the corresponding file forces another audit. A branch
+already pushed or an open release PR still stops a new release attempt.
 
 ### Implementation questions
 
@@ -85,6 +103,11 @@ gate, so later passes keep watching while a draft waits for you.
   live runs, an agent step silent for `stall_after` while nothing is awaited,
   and tool loops. A background run whose process died without an outcome counts
   as a crash. Runs you stopped and explicit `terminate` steps are not problems.
+- **Cost notices**: the pass summary lists up to five of the most expensive
+  outliers with the workflow, step, run ID, cost and prior median. `findings`
+  includes every outlier. Cost alone never triggers classification or starts
+  `run-issue`. A failure or loop in the same run still gets its own fingerprint
+  and normal triage.
 - **Fingerprints**: each problem is reduced to a fingerprint (detector,
   workflow, step, error type and the shape of the message). A recurrence bumps a
   counter instead of reaching the analyst again, and filed issues carry the
@@ -250,9 +273,25 @@ that it is user-facing, the concept review is skipped and the code review
 starts directly. The skip is shown at triage, at the approval gate and in the
 final summary (for example `Concept review skipped: docs_only (decision model,
 97%; user-facing 2%).`), never in the posted review. Anything else, including
-any decision failure, runs the concept review as before; follow-ups never
-skip it. The decision step needs `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`
-in Conductor's environment; without it the concept review always runs.
+any decision failure, runs the concept review. Follow-ups bypass this
+classifier; choosing a full review from a follow-up always runs the concept
+review. The decision step needs `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`
+in Conductor's environment.
+
+Before a concept review, Python gathers the description, linked issues in
+the same repository, project guidance and representative changes. For a
+follow-up it compares the last reviewed commit directly with the pinned head
+and includes numbered excerpts around earlier feedback. Reviewers inspect
+the original files when the excerpts are incomplete or ambiguous.
+
+Routine concept reviews use `gpt-6.2-sol` at medium reasoning; routine
+follow-ups use it at high reasoning. More than 12 changed files or 800
+added and deleted lines selects `gpt-6.3-astra` at high reasoning. Follow-ups
+also use Astra for more than four prior feedback sources, legacy comments,
+missing or unchanged comparisons, dropped feedback or unreadable threads.
+Binary changes and unavailable diff evidence fall back to Astra. These
+rules select a reviewer, not a verdict. They do not change the full code
+review, CI, approval or merge policy.
 
 Findings retain identities through triage, wording, and publication. Current
 CI results supersede earlier CI assessments; review summaries do not count as

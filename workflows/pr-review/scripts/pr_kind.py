@@ -49,9 +49,11 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "\n…[truncated]"
 
 
-def numstat(worktree: str, base: str, head: str) -> list[dict]:
+def numstat(worktree: str, base: str, head: str, *, incremental: bool = False, renames: bool = True) -> list[dict]:
+    revision = f"{base}..{head}" if incremental else f"{base}...{head}"
     out = subprocess.run(
-        ["git", "-C", worktree, "diff", "--numstat", "-z", "--no-color", "-M", f"{base}...{head}"],
+        ["git", "-C", worktree, "diff", "--numstat", "-z", "--no-color", "--no-ext-diff", "--no-textconv",
+         "-M" if renames else "--no-renames", revision, "--"],
         capture_output=True, text=True, timeout=GIT_TIMEOUT, check=True,
     ).stdout
     tokens = out.split("\0")
