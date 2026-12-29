@@ -262,9 +262,11 @@ that the pull request is still open at the reviewed head immediately before
 posting. A changed head requires a new review.
 
 Generated reviews open with brief appreciation before presenting the findings.
-Approvals use a short LGTM or equivalent and thanks tailored to the contribution,
-without claiming that waived findings were resolved. Inline findings keep their
-approved severity, and notes you write yourself are posted verbatim.
+Approvals use a script, not a model, to select a short thank-you by repository
+and PR number. It recognizes common title patterns, falls back to the change
+category or a general thank-you, and thanks authors for follow-up updates
+without claiming that waived findings were resolved. Inline findings keep
+their approved severity, and notes you write yourself are posted verbatim.
 
 On a follow-up run, fixed points are confirmed and their threads resolved when
 you approve, comment or post a note. To resolve them without publishing

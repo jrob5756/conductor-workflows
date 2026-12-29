@@ -571,14 +571,57 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual(self.route("confirm_threads_approve", {"ok": False}), "approval_writer")
         self.assertEqual(self.route("confirm_threads_note", {"ok": False}), "post_note")
         self.assertEqual(self.route("approval_writer", {"body": "Looks good, thanks!"}), "post_approval")
-        self.assertEqual(self.agents["approval_writer"]["input"], ["pr_resolver.output.pr_title"])
+        self.assertEqual(self.agents["approval_writer"]["type"], "script")
         self.assertIn("approval_writer.output.body", self.agents["post_approval"]["input"])
-        prompt = self.jinja.from_string(self.agents["approval_writer"]["prompt"])
-        fix = prompt.render(pr_resolver={"output": {"pr_title": "Fix timeout handling"}})
-        feature = prompt.render(pr_resolver={"output": {"pr_title": "Add export option"}})
-        self.assertIn("Fix timeout handling", fix)
-        self.assertIn("Add export option", feature)
-        self.assertNotEqual(fix, feature)
+
+    def approval(self, title, number=7, **optional):
+        import json
+        import subprocess
+
+        writer = self.agents["approval_writer"]
+        args = [self.jinja.from_string(arg).render(workflow={"dir": str(WORKFLOW.parent)})
+                for arg in writer["args"]]
+        stdin = self.render_declared("approval_writer", "stdin", {
+            "bootstrap.output.name_with_owner": "owner/repo",
+            "pr_resolver.output.pr_number": number,
+            "pr_resolver.output.pr_title": title,
+            **optional,
+        })
+        result = subprocess.run([writer["command"], *args], input=stdin, text=True, capture_output=True, check=True)
+        body = json.loads(result.stdout)["body"]
+        posted = self.render_declared("post_approval", "stdin", {"approval_writer.output.body": body})
+        self.assertEqual(json.loads(posted), {"mode": "approval", "body": body})
+        return body
+
+    def test_approval_personalizes_recognized_titles_without_echoing_arbitrary_text(self):
+        for title, phrase in (
+            ("feat(cli): add JSON export", "adding JSON export"),
+            ("fix: handle expired sessions", "handling expired sessions"),
+            ("docs: update installation instructions", "updating the installation instructions"),
+        ):
+            with self.subTest(title=title):
+                self.assertIn(f"Thanks for {phrase}!", self.approval(title))
+        fallback = self.approval("feat: miscellaneous changes")
+        for suffix in (" @someone", " [link](https://example.org)", " and more"):
+            self.assertEqual(self.approval("feat: add JSON export" + suffix), fallback)
+        self.assertEqual(self.approval('feat: add JSON export\n"CI passed"'), self.approval(""))
+
+    def test_approval_reuses_confident_classification_and_handles_absent_or_uncertain_results(self):
+        title = "feat: add CSV import"
+        classified = self.approval(title, **{"concept_skip.output": {"kind": "docs_only", "probability": 0.98}})
+        self.assertEqual(classified, self.approval("docs: revise examples"))
+        unsure = self.approval(title, **{"concept_skip.output": {"kind": "docs_only", "probability": 0.4}})
+        self.assertEqual(unsure, self.approval(title))
+        self.assertNotEqual(unsure, classified)
+
+    def test_followup_thanks_do_not_depend_on_thread_sync_success_or_claim_resolution(self):
+        for ok in (True, False):
+            body = self.approval("fix: handle expired sessions", **{"confirm_threads_approve.output.ok": ok})
+            self.assertRegex(body, r"Thanks for (the updates|following up|taking another look)!$")
+
+    def test_general_approvals_are_repeatable_across_processes_and_vary_between_prs(self):
+        self.assertEqual(self.approval(""), self.approval("An unrecognized change"))
+        self.assertGreater(len({self.approval("Update", number=n) for n in range(1, 6)}), 1)
 
     def test_followup_gates_can_resolve_fixed_threads_without_publishing(self):
         for name in ("followup_gate", "followup_blocking_gate", "followup_clear_gate"):
