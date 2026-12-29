@@ -160,6 +160,10 @@ agents:
       read-only commands against the two public repositories named in the
       prompt (issue search and view, release list and view).
 
+      Use the error and failing function to locate the relevant source lines
+      before reading entire files. Expand the search when the evidence is
+      incomplete. Keep all required release and duplicate checks.
+
       Classify the problem with exactly one verdict:
       - `engine`: a defect in Conductor itself (engine, providers, CLI,
         schema validation, routing, events) that other workflows could hit.
