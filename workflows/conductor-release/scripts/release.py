@@ -33,6 +33,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent / "pr_review"))
 
 import github_auth  # noqa: E402  (copy of pr-review/scripts/github_auth.py)
+from merge_readiness import is_transient  # noqa: E402
 
 NAME_WITH_OWNER = "microsoft/conductor"
 HOST = "github.com"
@@ -493,8 +494,15 @@ def verify(st: dict) -> dict:
         else:
             time.sleep(POLL_SECONDS)
     deadline = time.monotonic() + RUN_FINISH_SECONDS
+    view_args = ["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "status,conclusion"]
     while True:
-        view = gh_json(["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "status,conclusion"]) or {}
+        try:
+            view = gh_json(view_args) or {}
+        except ReleaseError as exc:
+            if not is_transient(str(exc)) or time.monotonic() >= deadline:
+                raise
+            # Reconnect once with a fresh gh process, watching the same published tag's run.
+            view = gh_json(view_args) or {}
         if view.get("status") == "completed":
             break
         if time.monotonic() > deadline:

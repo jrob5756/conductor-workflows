@@ -121,6 +121,34 @@ class OriginTests(unittest.TestCase):
             self.assertFalse(release.ORIGIN.search(url), url)
 
 
+class VerifyTests(unittest.TestCase):
+    RUNS = (0, '[{"databaseId": 7, "url": "run-url"}]', "")
+    TIMEOUT = (1, "", "failed to get run: net/http: TLS handshake timeout")
+
+    def test_run_view_reconnects_after_tls_timeout(self):
+        assets = [{"name": name} for name in (*release.EXPECTED_ASSETS, "pkg.whl", "pkg.tar.gz")]
+        replies = [self.RUNS, self.TIMEOUT, (0, '{"status":"completed","conclusion":"success"}', ""),
+                   (0, json.dumps({"assets": assets}), "")]
+        with mock.patch.object(release, "run", side_effect=replies) as run, \
+                mock.patch.object(release, "cleanup", return_value=[]) as cleanup:
+            result = release.verify({"tag": "v0.1.51"})
+        self.assertEqual(result["run_url"], "run-url")
+        self.assertEqual(run.call_args_list[1].args[0][:4], ["gh", "run", "view", "7"])
+        self.assertEqual(run.call_args_list[1], run.call_args_list[2])
+        cleanup.assert_called_once()
+
+    def test_run_view_fails_after_repeated_timeout_or_permanent_error(self):
+        for failures in ([self.TIMEOUT, self.TIMEOUT], [(1, "", "HTTP 403")]):
+            with self.subTest(failures=failures), \
+                    mock.patch.object(release, "run", side_effect=[self.RUNS, *failures]) as run, \
+                    mock.patch.object(release, "cleanup") as cleanup:
+                result = release.main(["verify", '{"tag":"v0.1.51"}'])
+                self.assertEqual(route("verify", result), "failed")
+                self.assertIn(failures[-1][2], result["error"])
+                self.assertEqual(run.call_count, 1 + len(failures))
+                cleanup.assert_not_called()
+
+
 class RoutingTests(unittest.TestCase):
     def test_nothing_pending_ends_successfully(self):
         self.assertEqual(route("release_state", {"ok": True, "nothing_to_release": True}), "nothing_to_release")
