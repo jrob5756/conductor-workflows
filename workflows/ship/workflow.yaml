@@ -207,7 +207,7 @@ workflow:
 
   runtime:
     provider: copilot
-    default_model: gpt-6.1-sol
+    default_model: gpt-6.2-sol
     max_session_seconds: 3600
     checkpoint:
       every_agent: true   # long, human-gated run — keep it resumable after an
@@ -264,13 +264,13 @@ workflow:
     coder_model:
       type: string
       required: false
-      default: claude-opus-5.5
+      default: claude-opus-5.6
       description: "Model the coder implements the plan with, unless the decision model is sure the plan is simple (see `coder_model_light`)."
 
     coder_model_light:
       type: string
       required: false
-      default: claude-sonnet-5.5
+      default: claude-sonnet-5.6
       description: "Cheaper coder model used instead of `coder_model` when the decision model is at least 85% sure the approved plan is a small, local, mechanical change. Picked once before the first coder round and kept for the whole run. Empty disables the picker."
 
     decision_model:
@@ -595,7 +595,7 @@ agents:
 
   - name: planner
     description: Studies the codebase and produces an implementation plan for the issue, raising the questions it genuinely cannot answer from the code
-    model: gpt-6-astra
+    model: gpt-6.3-astra
     context_tier: long_context
     reasoning:
       effort: xhigh
@@ -1155,7 +1155,7 @@ agents:
 
   - name: review
     description: Reviews the pull request and reports what needs changing, without touching the code — a separate step applies the findings
-    model: gpt-6-astra 
+    model: gpt-6.3-astra 
     context_tier: long_context
     reasoning:
       effort: high
@@ -1210,7 +1210,7 @@ agents:
   - name: review_fixer
     description: Applies the review's findings and pushes them, so the review itself never has to double as an implementer
     max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     context_tier: long_context
     reasoning:
       effort: medium
@@ -1691,7 +1691,7 @@ agents:
   - name: ci_fixer
     description: Diagnoses the CI failures on the pull request's head from the failed jobs' logs, fixes the ones the branch caused, re-runs the repository's own checks and pushes, so CI is waited on again for the new commit
     max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     context_tier: long_context
     reasoning:
       effort: high
@@ -2071,7 +2071,7 @@ agents:
   - name: conflict_resolver
     description: Merges the base branch into the pull request branch and resolves the conflicts, re-running the repository's own checks before pushing
     max_session_seconds: 28800  # 8 hours; other steps keep the 1-hour runtime default
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     context_tier: long_context
     reasoning:
       effort: high
