@@ -1025,6 +1025,11 @@ agents:
       step publishes what a human approves, and it can only publish what you
       actually wrote down.
 
+      Keep the worktree read-only, including ignored files. Disable caches
+      (e.g. `ruff format --check --no-cache`, `ruff check --no-cache`) or
+      direct all tool output to a temporary directory outside the worktree.
+      Skip checks that cannot run this way. Pass this rule to all subagents.
+
       Exclude code bugs, missing wiring, API correctness, edge cases, tests,
       error handling, security defects, style, naming, documentation coverage
       and refactoring suggestions. Those belong exclusively to code review.
@@ -1310,6 +1315,11 @@ agents:
       files, do not commit, do not push, and do not create a GitHub review or
       comment. The skill's post-review section does not apply here: a later
       step publishes exactly what a human approves.
+
+      Keep the worktree read-only, including ignored files. Disable caches
+      (e.g. `ruff format --check --no-cache`, `ruff check --no-cache`) or
+      direct all tool output to a temporary directory outside the worktree.
+      Skip checks that cannot run this way. Pass this rule to all subagents.
 
       A finding you phrase vaguely is one the human cannot judge and the
       writer cannot word. Every finding must stand on its own — someone
@@ -2014,6 +2024,11 @@ agents:
       files, do not commit, do not push, and do not comment on GitHub. A later
       step publishes what a human approves, and it can only publish what you
       actually wrote down.
+
+      Keep the worktree read-only, including ignored files. Disable caches
+      (e.g. `ruff format --check --no-cache`, `ruff check --no-cache`) or
+      direct all tool output to a temporary directory outside the worktree.
+      Skip checks that cannot run this way. Pass this rule to all subagents.
     prompt: |
       For read-only GitHub queries, replace the `gh` command with:
       `python3 "{{ workflow.dir }}/scripts/github_auth.py" "{{ bootstrap.output.host }}" "{{ bootstrap.output.gh_user }}" "{{ bootstrap.output.auth_source }}" gh`.

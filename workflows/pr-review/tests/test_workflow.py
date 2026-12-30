@@ -9,6 +9,15 @@ WORKFLOW = Path(__file__).resolve().parents[1] / "workflow.yaml"
 
 
 class WorkflowRoutingTests(unittest.TestCase):
+    def test_reviewers_keep_tool_caches_out_of_worktree(self):
+        for name in ("concept_review", "code_review", "followup_review"):
+            with self.subTest(agent=name):
+                instructions = self.agents[name]["system_prompt"]
+                self.assertIn("ignored files", instructions)
+                self.assertIn("ruff format --check --no-cache", instructions)
+                self.assertIn("ruff check --no-cache", instructions)
+                self.assertIn("subagents", instructions)
+
     def test_review_and_publication_use_pinned_base(self):
         for name in ("concept_review", "code_review", "followup_review"):
             agent = self.agents[name]
