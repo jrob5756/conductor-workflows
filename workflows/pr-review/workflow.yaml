@@ -2049,7 +2049,9 @@ agents:
 
       Your last comment was {{ prior_review.output.last_interaction_at }}.
       {% endif %}
-      {% for item in prior_review.output.prior_items %}
+      Verified CI findings are omitted here and checked separately against
+      the final CI results. Cite only the IDs shown below; gaps are intentional.
+      {% for item in prior_review.output.prior_items if item.source_type != 'ci' %}
 
       ---
 
@@ -2062,6 +2064,9 @@ agents:
       - **{{ reply.author }}**: {{ reply.body }}
       {% endfor %}
       {% endif %}
+      {% else %}
+      No earlier points need assessment. Return empty `items` and
+      `duplicate_sources`, but still check the changes for new problems.
       {% endfor %}
 
       ---
@@ -2142,10 +2147,10 @@ agents:
         summary and inline duplicates. Several points may share one source
         when a body raises multiple concerns. Do not count the summary as an
         additional finding or discard its body-only points.
-      - `source_type` is `code` or `ci`. Items with verified `ci` provenance
-        belong to the final CI check, not a code-based status assessment.
-        Legacy CI-only points may be explicitly classified `ci`; split mixed
-        code/CI comments into separate points. Never label code feedback CI.
+      - Keep every `code` source classified as `code`, even when it asks
+        for the same fix as a failing check. Use `source_type: ci` only
+        for CI-only points from `legacy` sources; split mixed legacy
+        code/CI comments into separate points.
       - `duplicate_sources` accounts for a legacy summary not cited in items:
         {"source_id": "p1", "covered_by": ["p2", "p3"], "evidence": "Every point in p1 duplicates these examined sources."}
         Use this ONLY after reading all its content. Every covered source

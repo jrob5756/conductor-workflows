@@ -258,6 +258,35 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertEqual(json.loads(template.render(ci_start={"output": 1}, ci_retry={"output": 2})), 2)
         self.assertEqual(self.route("cleanup_report", {}, ci_retry={"output": {"ok": False}}), "ci_failed")
 
+    def test_verified_ci_duplicates_bypass_followup_reviewer_but_reach_reconciliation(self):
+        import json
+
+        prior = [
+            {"id": "p1", "source_type": "code", "body": "Add a release note."},
+            {"id": "p2", "source_type": "ci", "body": "Release note check failed."},
+            {"id": "p3", "source_type": "legacy", "body": "Also update the docs."},
+        ]
+        for item in prior:
+            item.update(kind="finding", path="", replies=[])
+        history = {"output": {"prior_items": prior, "last_review_state": "COMMENTED",
+                              "last_review_at": "", "last_review_commit": "", "items_dropped": 0,
+                              "context_comments": []}}
+        prompt = self.jinja.from_string(self.agents["followup_review"]["prompt"]).render(
+            workflow={"dir": "."}, bootstrap={"output": {"host": "", "gh_user": "", "auth_source": ""}},
+            pr_resolver={"output": {"pr_number": 1, "pr_title": "Update", "pr_url": ""}},
+            pr_worktree={"output": {"worktree_path": ".", "branch": "topic", "base_sha": "a" * 40}},
+            prior_review=history, followup_evidence={"output": {}},
+        )
+        self.assertIn("### `p1`", prompt)
+        self.assertNotIn("### `p2`", prompt)
+        self.assertNotIn("Release note check failed.", prompt)
+        self.assertIn("### `p3`", prompt)
+        rendered = self.jinja.from_string(self.agents["build_followup_questions"]["stdin"]).render(
+            followup_review={"output": {"items": [], "duplicate_sources": []}},
+            prior_review=history, ci_wait={"output": {"findings": []}},
+        )
+        self.assertEqual(json.loads(rendered)["prior_items"], prior)
+
     def test_followup_ci_findings_bypass_model_and_prevent_clear_route(self):
         import json
 
