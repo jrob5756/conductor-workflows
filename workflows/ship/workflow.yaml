@@ -10,7 +10,7 @@
 #     ↓
 #   kickoff_writer            word a starting-work comment for this issue
 #     ↓
-#   worktree_setup            [worktree skill] assign, comment, cut a worktree
+#   worktree_setup            [gh-cli, git-workflow] assign, comment, cut a worktree
 #     ↓
 #   worktree_verify (script)  assert the worktree exists; emit an absolute path
 #     ↓
@@ -137,14 +137,12 @@
 #
 #     issue_resolver, ship_draft, publish   git@jason-tools    gh-cli, git-workflow
 #     kickoff_writer                        writing@jason-tools humanizer
-#     worktree_setup                        issues@jason-tools worktree
+#     worktree_setup                        git@jason-tools    gh-cli, git-workflow
 #     planner                               ado@jason-tools    ado agent (ADO MCP)
 #     planner                          ms-internal@jason-tools ms-internal agent (Learn, EngHub)
-#     coder                                 dev@jason-tools    code-comments
 #     review                                prs@jason-tools    code-review
 #     review_fixer, conflict_resolver,      git@jason-tools    git-workflow, gh-cli
 #       ci_fixer
-#     review_fixer, ci_fixer                dev@jason-tools    code-comments
 #
 #   Entries are `plugin@marketplace`, so they resolve against the installed
 #   `jason-tools` marketplace. To run this against a different marketplace,
@@ -468,34 +466,42 @@ agents:
     reason: "Issue '{{ workflow.input.issue }}' could not be read from GitHub. {{ issue_resolver.output.notes }}"
 
   - name: worktree_setup
-    description: Claims the issue and creates an isolated worktree and branch for it, using the worktree skill
+    description: Claims the issue and creates an isolated worktree and branch for it
     model: gpt-6-luna
     plugins:
-      - issues@jason-tools    # worktree
+      - git@jason-tools       # gh-cli, git-workflow
     input:
       - issue_resolver.output.issue_number
+      - issue_resolver.output.issue_title
+      - bootstrap.output.name_with_owner
+      - bootstrap.output.default_branch
       - kickoff_writer.output.body
     system_prompt: |
-      You invoke the `worktree` skill and report what it did. The skill owns
-      the procedure — assigning, commenting, naming and creating the worktree.
-      Follow it as written, with one exception: post the starting-work comment
-      you are given instead of the skill's fixed text. Do not substitute your
-      own steps and do not write any implementation code.
+      Use the gh-cli and git-workflow skills to claim the issue and prepare
+      an isolated worktree. Do not write any implementation code.
+
+      Report the absolute worktree path and branch name verified on disk.
+      If a step fails, stop and report the error and which steps succeeded.
     prompt: |
-      /worktree #{{ issue_resolver.output.issue_number }}
+      Repository: {{ bootstrap.output.name_with_owner }}
+      Issue: #{{ issue_resolver.output.issue_number }}
+      Title: {{ issue_resolver.output.issue_title }}
+      Default branch: {{ bootstrap.output.default_branch }}
 
-      For the starting-work comment, post this body verbatim in place of the
-      skill's default text:
+      1. Use gh to check the issue's assignees. If someone else owns the
+         issue, stop without making changes. Otherwise assign it to yourself
+         if needed.
+      2. Post this kickoff comment verbatim with `gh issue comment` using
+         `--body-file -` and stdin:
 
-      ```
-      {{ kickoff_writer.output.body }}
-      ```
+         ```
+         {{ kickoff_writer.output.body }}
+         ```
 
-      Pass it to `gh` safely (for example `-F body=@-` with the text on stdin)
-      so quotes in it cannot break the command.
-
-      Then report the worktree exactly as the skill left it. The absolute path
-      and branch name must match what is on disk — every later step runs there.
+      3. Use the git-workflow skill's `w` operation to create a worktree
+         from the latest remote default branch. Name the branch
+         `<type>/<issue-number>-<short-description>` and follow the
+         skill's worktree directory convention.
     output:
       worktree_path:
         type: string
@@ -933,8 +939,6 @@ agents:
     context_tier: long_context
     reasoning:
       effort: high
-    plugins:
-      - dev@jason-tools       # code-comments
     working_dir: "{{ worktree_verify.output.worktree_path }}"
     input:
       - planner.output.plan
@@ -955,6 +959,9 @@ agents:
 
       You work only inside the worktree you are given. Do not commit, do not
       push, and do not open a pull request; a later step owns all of that.
+
+      Comment only non-obvious reasoning, constraints, and public contracts.
+      Remove stale comments and avoid restating the code.
 
       Verification is part of the job, not an optional extra. Code that has not
       been built, linted and tested is not finished, and reporting it as
@@ -1209,7 +1216,6 @@ agents:
       effort: medium
     plugins:
       - git@jason-tools       # git-workflow, gh-cli
-      - dev@jason-tools       # code-comments
     working_dir: "{{ worktree_verify.output.worktree_path }}"
     input:
       - review.output.blocking
@@ -1230,6 +1236,9 @@ agents:
       Every line you change must trace to a finding you were given. Unrequested
       refactors, extra hardening and adjacent cleanups are what turn a small
       review pass into a diff that needs its own review.
+
+      Comment only non-obvious reasoning, constraints, and public contracts.
+      Remove stale comments and avoid restating the code.
 
       A finding you cannot fix correctly is worth more reported than guessed
       at. Say so and move on.
@@ -1688,7 +1697,6 @@ agents:
       effort: high
     plugins:
       - git@jason-tools       # git-workflow, gh-cli
-      - dev@jason-tools       # code-comments
     working_dir: "{{ worktree_verify.output.worktree_path }}"
     input:
       - ci_wait.output
@@ -1721,6 +1729,9 @@ agents:
 
       Every line you change must trace to a failure you diagnosed. Do not
       refactor, harden or tidy anything else while you are in there.
+
+      Comment only non-obvious reasoning, constraints, and public contracts.
+      Remove stale comments and avoid restating the code.
     prompt: |
       CI did not pass on PR #{{ ship_draft.output.pr_number }}
       (`{{ bootstrap.output.name_with_owner }}`, branch
