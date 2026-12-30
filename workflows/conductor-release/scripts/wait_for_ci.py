@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Wait for CI on the published pull request, using pr-review's CI logic unchanged.
+"""Wait for CI on the published pull request.
 
 Usage:
     wait_for_ci.py <name_with_owner> <pr_number> <ignored_checks_json>
 
-Pins the pull request's current head, then runs pr-review's `ci.start` (reuse
+Pins the pull request's current head, then runs `ci.start` (reuse
 passing or running Actions runs, approve fork runs awaiting approval, re-run a
 failed run once) and `ci.wait` (wait up to 30 minutes for every Actions run and
 every reported or required check on that head). Always prints one JSON object
 and exits 0. `passed` is true only when CI finished on the pinned head with no
 blocking finding; the workflow merges exactly that `head_sha`.
 
-The CI logic is pr-review's own `ci.py`, `merge_readiness.py` and
-`github_auth.py`, kept as byte-identical copies in `scripts/pr_review/` so both
-workflows judge a pull request's CI the same way. They are copies, not an
-import from `../../pr-review`, because a registry fetch downloads only this
-workflow's directory. tests/test_pr_review_copies.py fails when they drift.
+Ship owns this script and the CI helpers in scripts/pr_review/. A registry
+fetch downloads only one workflow directory, so conductor-release vendors
+copies and checks parity in tests/test_copies.py.
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "pr_review"))
 
-import ci  # noqa: E402  (copy of pr-review/scripts/ci.py)
+import ci  # noqa: E402
 from merge_readiness import QueryError, parse_json, query, validate_ignored_checks  # noqa: E402
 
 HEAD_LOOKUP_TIMEOUT = 120

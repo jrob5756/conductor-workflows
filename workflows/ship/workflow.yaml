@@ -43,7 +43,7 @@
 #     ↓
 #   conflict_check (script)   again: the base may have moved during the review
 #     ↓
-#   ci_wait (script) ←─────┐  pr-review's CI logic: reuse, approve or re-run
+#   ci_wait (script) ←─────┐  reuse, approve or re-run Actions
 #     ↓  ↘ ci_failure_logs ┤  once, then wait on the pinned head; failed →
 #     ↓      ↓ ci_triage   │  [decision] flaky or infrastructure? a sure
 #     ↓      ↓ ci_rerun ───┤  verdict re-runs CI once per head, else →
@@ -261,7 +261,7 @@ workflow:
       type: array
       required: false
       default: ["license/cla"]
-      description: "Exact, case-sensitive PR check names that the CI wait does not wait for or treat as failures, as in pr-review. Pass `[]` to wait on every check. Exclusions are disclosed in the CI summary."
+      description: "Exact, case-sensitive PR check names that the CI wait does not wait for or treat as failures. Pass `[]` to wait on every check. Exclusions are disclosed in the CI summary."
 
     coder_model:
       type: string
@@ -1456,10 +1456,8 @@ agents:
       - to: ci_wait
 
   - name: ci_wait
-    description: Waits for CI on the pull request's current head the way pr-review does, and pins the commit that may be merged
-    # A script, not an agent: it reuses pr-review's ci.py, kept as an exact copy
-    # in scripts/pr_review/ because a registry fetch downloads only this
-    # workflow's directory (a test fails if it drifts). It reuses passing or running Actions runs,
+    description: Waits for CI on the pull request's current head and pins the commit that may be merged
+    # scripts/pr_review/ci.py reuses passing or running Actions runs,
     # approves fork runs awaiting approval, re-runs a failed run once, then waits
     # up to 30 minutes for every run and every reported or required check on the
     # pinned head. Merging is offered only for that head_sha.

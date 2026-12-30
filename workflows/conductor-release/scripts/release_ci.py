@@ -7,7 +7,7 @@ Usage:
 The release diff touches only the changelog, pyproject.toml and uv.lock, so a
 failed Actions run on it is nearly always a flaky test. wait_for_ci.py (ship's
 copy, unchanged) waits once. When that wait ends with nothing but failed
-Actions runs, a second call re-runs them (pr-review's `ci.start` retries a
+Actions runs, a second call re-runs them (ship's `ci.start` retries a
 completed failed run) and waits for the new attempt. A second failure, a
 timeout or any other finding fails the pass as before; the PR stays open.
 Prints the same JSON object as wait_for_ci.py and exits 0.

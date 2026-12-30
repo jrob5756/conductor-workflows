@@ -32,7 +32,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "pr_review"))
 
-import github_auth  # noqa: E402  (copy of pr-review/scripts/github_auth.py)
+import github_auth  # noqa: E402  (copy of ship/scripts/pr_review/github_auth.py)
 from merge_readiness import is_transient  # noqa: E402
 
 NAME_WITH_OWNER = "microsoft/conductor"
