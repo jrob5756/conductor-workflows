@@ -38,8 +38,8 @@ jobs:
           pip install /tmp/conductor/*.whl pyyaml
           conductor --version
 
-      - name: Test PR review scripts and routing
-        run: python3 -m unittest discover -s workflows/pr-review/tests -v
+      - name: Test basic PR review scripts and routing
+        run: python3 -m unittest discover -s workflows/pr-review-basic/tests -v
 
       - name: Test run monitor scripts and routing
         run: python3 -m unittest discover -s workflows/run-monitor/tests -v

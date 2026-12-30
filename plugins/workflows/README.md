@@ -8,7 +8,7 @@ registry as skills.
 | Skill | Runs |
 |-------|------|
 | `ship` | The `ship` workflow: takes an existing GitHub issue to a merged pull request |
-| `pr-review` | The `pr-review` workflow on an existing pull request |
+| `pr-review` | `pr-review-basic`: review an existing PR and optionally post comments after preview. No approval or merge. |
 | `sdd-design` | The `sdd-design` workflow: a reviewed solution design document |
 | `sdd-plan` | The `sdd-plan` workflow: design plus implementation plan, or the plan only from an existing design |
 | `sdd-implement` | The `sdd-implement` workflow: implements a plan epic by epic in its own git worktree |
@@ -40,7 +40,7 @@ drift apart.
 
 ```text
 /workflows:ship 123
-/workflows:pr-review owner/repo#45 no merge
+/workflows:pr-review owner/repo#45
 /workflows:sdd-design Add OAuth2 login output docs/auth.design.md
 /workflows:sdd-plan Add OAuth2 login design docs/auth.design.md
 /workflows:sdd-implement docs/auth.plan.md

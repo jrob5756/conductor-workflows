@@ -8,13 +8,13 @@ Public workflow registry for [Conductor](https://github.com/microsoft/conductor)
 |------|-------------|
 | `conductor-release` | Cut a `microsoft/conductor` release when changelog fragments are pending: audit every commit since the last release and fill changelog gaps, compile the changelog, bump the patch version (or `version`), open the release PR, merge it once CI passes, tag the merge commit to trigger the Release workflow and verify the published release. No human gates; nothing is released when only internal changes landed (`force=true` overrides), and `dry_run=true` builds the release in a throwaway worktree without pushing anything |
 | `document-review` | Review-only scoring of a markdown document on technical accuracy and readability, with threshold short-circuit |
-| `pr-review` | Review open pull requests for repository fit and implementation quality in isolated worktrees. A PR that conflicts with its base pauses before review to ask the author to resolve it, resolve it here with a verified merge commit, or review anyway. Reuse passing CI, approve or retry runs only when needed, and reconcile current checks without duplicate findings. Follow-up runs track distinct earlier findings. Fixed points get a fix-confirmed reply and are resolved, unfixed ones are replied to on their original thread (reopened if resolved), and new problems become new inline comments. Validate approved finding coverage and the reviewed head before publishing. Approving also squash-merges once readiness checks pass, and follow-ups where everything was addressed approve and merge automatically; stopped runs remain resumable until explicitly discarded |
+| `pr-review-basic` | Review an open PR in an isolated worktree. Parallel reviewers check project fit, code and tests. Preview the consolidated feedback and decide whether to post it as one comment review. |
 | `run-issue` | Analyze one problem `run-monitor` found, from redacted evidence only, and draft a generic issue for an engine bug (`microsoft/conductor`) or a bug in this registry's workflows. A leak check blocks personal or local data and a human gate decides whether it is filed. `run-monitor` launches one per case in the background |
 | `run-monitor` | Watch local Conductor runs for failed steps, loops, stalls, crashes, schema repairs and engine tracebacks. Report cost outliers without model calls. A decision model filters other new problems before `run-issue` investigates them in the background |
 | `sdd-design` | Solution design document with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge (no implementation plan) |
 | `sdd-plan` | Solution design + implementation plan with technical and readability review cycles, a fixer agent applying targeted revisions between rounds, and a human gate when reviews don't converge. Optional `design` input switches it to plan-only mode, consuming an existing design document (e.g. one produced by `sdd-design`) |
 | `sdd-implement` | Implement a plan epic-by-epic in an isolated git worktree, with epic-level and plan-level review. The coder, fixers, and reviewers can ask human questions when the plan or code cannot settle a decision |
-| `ship` | Take an existing GitHub issue to a merged pull request: cuts a worktree, plans behind a human question gate (a plan the planner raised no questions about is approved automatically unless `auto_approve_plan=false`), implements unattended, opens a draft PR, resolves any merge conflicts with the base automatically (before the review and again before CI), reviews it and applies the findings in a separate step, publishes it and waits for CI the way `pr-review` does, then merges exactly the CI-verified commit behind a human gate with full branch and worktree cleanup. Failed CI is fixed automatically up to `max_ci_fix_rounds` times (diagnose the failed jobs, then push a fix or re-run a flaky failure, and wait for CI again) before pausing to offer another fix, a re-run, a merge anyway or a stop; conflicts that survive `max_conflict_rounds` automatic resolutions pause to ask what to do, and `autopilot=true` bypasses every human gate but stops instead of merging when CI still does not pass. A Copilot decision model (`decision_model`, default `microsoft-decision-1-1`, experimental; needs `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`) runs the coder on `coder_model_light` for a plan it is at least 85% sure is a small, local change, and re-runs CI without the fixer, once per head and within `max_ci_fix_rounds`, for a failure it is at least 85% sure is flaky or infrastructure. Anything else, or `decision_model=""`, keeps `coder_model` and the CI fixer |
+| `ship` | Take an existing GitHub issue to a merged pull request: cuts a worktree, plans behind a human question gate (a plan the planner raised no questions about is approved automatically unless `auto_approve_plan=false`), implements unattended, opens a draft PR, resolves any merge conflicts with the base automatically (before the review and again before CI), reviews it and applies the findings in a separate step, publishes it and waits for CI on the published head, then merges exactly the CI-verified commit behind a human gate with full branch and worktree cleanup. Failed CI is fixed automatically up to `max_ci_fix_rounds` times (diagnose the failed jobs, then push a fix or re-run a flaky failure, and wait for CI again) before pausing to offer another fix, a re-run, a merge anyway or a stop; conflicts that survive `max_conflict_rounds` automatic resolutions pause to ask what to do, and `autopilot=true` bypasses every human gate but stops instead of merging when CI still does not pass. A Copilot decision model (`decision_model`, default `microsoft-decision-1-1`, experimental; needs `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`) runs the coder on `coder_model_light` for a plan it is at least 85% sure is a small, local change, and re-runs CI without the fixer, once per head and within `max_ci_fix_rounds`, for a failure it is at least 85% sure is flaky or infrastructure. Anything else, or `decision_model=""`, keeps `coder_model` and the CI fixer |
 
 ## Usage
 
@@ -178,165 +178,31 @@ conductor run run-monitor@public --input stall_after=1h
 conductor run run-monitor@public --input dry_run=true
 ```
 
-### PR review behavior
+### Basic PR review
 
-Run `pr-review` from the repository containing an open pull request. Closed
-and merged pull requests stop before review. Each invocation owns a separate
-worktree; starting another review does not remove an earlier checkout.
-
-GitHub authentication is checked automatically before any review or worktree
-starts. Preflight tries the active stored account first, then other accounts
-on the target host, selecting the first with repository write access. Public
-read access alone is insufficient for this workflow's CI and publishing actions.
-You are prompted only if no usable account is found or GitHub refuses the PR
-read: authenticate or repair permissions, then choose **Retry**, or stop
-without starting a review.
-
-The selected identity is pinned for PR discovery, prior-review lookup, checkout,
-CI, publication, and merging. Credentials are loaded into command environments,
-never workflow outputs or checkpoints; `gh`'s global active account is unchanged.
-Review agents are instructed to use the same authenticated command wrapper.
-Checkout fetches use HTTPS and a command-local GitHub credential helper, without
-changing your remotes or global Git configuration.
-An explicitly supplied `GH_TOKEN`/`GITHUB_TOKEN` (or the corresponding enterprise
-token) takes precedence and is never silently replaced by a stored credential.
-Changing that environment token requires a new run.
-
-Repository write permission is a preflight check, not a guarantee of token scopes
-or organization policy. If GitHub rejects a fork CI approval with an authorization
-error, the workflow pauses **before code review**. Restore the selected account's
-access and retry CI, or stop and clean up. Retrying does not switch identities,
-and it reuses already passing/running CI. Actual test failures still become
-blocking review findings. Permission changes after review begins can still make
-later operations fail; publication never blindly retries an uncertain write.
-
-On both first and follow-up reviews, failed GitHub Actions jobs get a diagnosis
-before triage. A tool-free agent compares bounded failure excerpts and changed
-files with matching jobs in GitHub's attempt and branch history. It separates
-the likely cause from whether the PR contributed, states confidence and suggests
-a next step. No matching jobs (for example, an approval-only attempt) do not
-count as a test run. Missing evidence or a failed diagnosis never clears CI.
-Passing CI makes no diagnosis call.
-
-Choose **Rerun failed jobs** on one or more eligible findings instead of
-posting them. After you finish triage, the workflow rechecks the open PR,
-commit and run attempts, then asks GitHub to rerun only those runs' failed
-jobs and dependents. It waits for the new attempts and checks CI again without
-repeating code review. Unchanged decisions are kept. Only new or changed
-failures need another decision, and a clean retry still leaves approval to
-you. There is one retry round per review. External checks and missing or
-unverifiable runs cannot be retried here.
-
-GitHub runs no `pull_request` CI on a branch that conflicts with its base, so the
-workflow checks for conflicts right after checkout, before any review or CI. A
-conflicting PR pauses at a gate with four choices: **ask the author** (posts the
-previewed comment and ends the run), **resolve it here**, **review anyway** (CI
-reports the conflict as a blocking finding), or stop. Resolving merges the pinned
-base into the PR head, never rebasing. A separate step checks the merge commit
-contains both sides, has no conflict markers and merges cleanly, then pushes it
-without force. On a fork this needs "Allow edits by maintainers". The review then
-restarts on the new head. A failed attempt pushes nothing and returns to the gate.
-
-Four inputs control repository-specific policy without changing the workflow:
-
-| Input | Default | Behavior |
-|-------|---------|----------|
-| `ignored_checks` | `["license/cla"]` | Exact, case-sensitive PR check names excluded from review-time waiting and findings. Pass `[]` to inspect every check, or a different array to replace the default. Exclusions are disclosed in the CI summary. |
-| `merge` | `true` | **Approve and merge** squash-merges the reviewed head once a fresh readiness check passes; if something blocks it, a gate shows the blockers and lets you recheck. Set `false` for **Approve only**, which finishes after posting the approval and cleaning up, without merge checks or merging. |
-| `auto_approve` | `true` | On a follow-up where every earlier point was addressed and nothing new or failing turned up, approve (and merge, with `merge=true`) without asking. A draft, your own PR, unreadable threads or older comments, or a review left under another `gh` account still asks. Set `false` to always ask. |
-| `decision_model` | `microsoft-decision-1-1` | Copilot decision model that may skip the concept review on a first pass (see below). Pass an empty string to always run it. |
+From a checkout of the target repository, with Git, Python 3, and `gh`
+signed in to an account with write access:
 
 ```bash
-conductor run pr-review@public --input pr=572 --input merge=false
-conductor run pr-review@public --input pr=572 --input 'ignored_checks=[]'
-conductor run pr-review@public --input pr=572 --input 'ignored_checks=["license/cla","another/check"]'
+conductor run pr-review-basic@public --input pr=123
 ```
 
-Exclusions never bypass merge requirements or suppress underlying Actions run
-failures. A pending or failing required CLA check can therefore still block
-merging when `merge=true`; the merge never bypasses checks or branch protections.
+The plugin command remains `/workflows:pr-review 123`. For direct callers,
+replace the old `pr-review@public` reference with `pr-review-basic@public`
+or use the MCP tool `pr_review_basic`. The only input is `pr` (a number,
+`owner/repo#number`, or an HTTPS PR URL). No extra review plugins are needed.
 
-CI startup distinguishes passing results reused, runs already in progress,
-fork approvals, and retries of failed runs. The workflow still inspects fresh
-results after review. Missing Actions runs trigger bounded rediscovery, not
-an immediate failure or an assumption that no CI exists. External checks and
-required checks are inspected too. If enabled workflows exist but their
-applicability cannot be established, the workflow reports that uncertainty
-rather than claiming CI passed.
+The [workflow](workflows/pr-review-basic/workflow.yaml) checks out a pinned
+PR head beside the repository in `<repo>.worktrees/`. Three read-only
+reviewers run in parallel. A fourth agent combines their feedback. The
+workflow removes its checkout before asking you to **Post review** or
+**Dismiss without posting**. It posts nothing if the review is clean.
 
-On a first pass, a Copilot decision model reads the PR title, a capped
-description, the changed files with their line counts and a short diff
-excerpt, and answers two questions: what kind of change it is, and whether
-users would notice it. When it is at least 85% sure the change is docs-only,
-tests-only, a dependency bump, CI/build or a pure refactor, and at most 15%
-that it is user-facing, the concept review is skipped and the code review
-starts directly. The skip is shown at triage, at the approval gate and in the
-final summary (for example `Concept review skipped: docs_only (decision model,
-97%; user-facing 2%).`), never in the posted review. Anything else, including
-any decision failure, runs the concept review. Follow-ups bypass this
-classifier; choosing a full review from a follow-up always runs the concept
-review. The decision step needs `COPILOT_CLI_ENABLED_FEATURE_FLAGS=DECISIONS_API`
-in Conductor's environment.
-
-Before a concept review, Python gathers the description, linked issues in
-the same repository, project guidance and representative changes. For a
-follow-up it compares the last reviewed commit directly with the pinned head
-and includes numbered excerpts around earlier feedback. Reviewers inspect
-the original files when the excerpts are incomplete or ambiguous.
-
-Routine concept reviews use `gpt-6.2-sol` at medium reasoning; routine
-follow-ups use it at high reasoning. More than 12 changed files or 800
-added and deleted lines selects `gpt-6.3-astra` at high reasoning. Follow-ups
-also use Astra for more than four prior feedback sources, legacy comments,
-missing or unchanged comparisons, dropped feedback or unreadable threads.
-Binary changes and unavailable diff evidence fall back to Astra. These
-rules select a reviewer, not a verdict. They do not change the full code
-review, CI, approval or merge policy.
-
-Findings retain identities through triage, wording, and publication. Current
-CI results supersede earlier CI assessments; review summaries do not count as
-additional findings when their relationship to inline findings is accounted
-for. Publication rejects missing or duplicate approved findings and checks
-that the pull request is still open at the reviewed head immediately before
-posting. A changed head requires a new review.
-
-Generated reviews open with brief appreciation before presenting the findings.
-Approvals use a script, not a model, to select a short thank-you by repository
-and PR number. It recognizes common title patterns, falls back to the change
-category or a general thank-you, and thanks authors for follow-up updates
-without claiming that waived findings were resolved. Inline findings keep
-their approved severity, and notes you write yourself are posted verbatim.
-
-On a follow-up run, fixed points are confirmed and their threads resolved when
-you approve, comment or post a note. To resolve them without publishing
-anything else, choose **Resolve the fixed threads, post nothing else**;
-**Post nothing** leaves every thread as it was.
-
-Stopping through the dashboard retains the checkpoint and worktree for
-resumption. It is not the same as choosing **Post nothing**, which follows the
-workflow's cleanup path. Keep retained worktrees until you resume or explicitly
-discard their runs; discarding a worktree makes checkpoints depending on it
-unusable. Cleanup warnings identify resources that could not safely be removed.
-
-To discard a retained run, first stop its runner/dashboard and do not resume it
-concurrently. From this registry checkout, supply the exact worktree path
-reported by the run:
-
-```bash
-python3 workflows/pr-review/scripts/discard.py \
-  /path/to/target-repository '/path/to/target-repository.worktrees/pr-123-<id>' \
-  --acknowledge-discard
-```
-
-Discard verifies ownership, the reviewed head, and runner liveness. It refuses
-active or uncertain owners and legacy worktrees without ownership records.
-Add `--allow-dirty` only when you also intend to delete uncommitted, untracked,
-and ignored files. It does not override ownership or changed-head checks.
-
-The owned-worktree lifecycle requires Linux (`/proc`) or macOS (`ps`/`sysctl`), plus `flock`.
-Automatic discard cannot verify ownership across boots or PID namespaces and
-refuses those cases; inspect retained resources manually rather than bypassing
-the checks. A still-live dashboard is conservatively treated as an active owner.
+Only added lines receive inline comments. Other findings appear in the
+review body. The workflow checks the PR is still open and both the base and
+head match the reviewed commits before posting. It never changes CI,
+approves, merges, or tracks follow-ups. This example accepts UTF-8 patches
+up to 120,000 bytes and requires Linux or macOS for worktree ownership checks.
 
 ## Plugin marketplace
 
@@ -360,7 +226,7 @@ starts a workflow on its own:
 | Plugin | Skill | Runs |
 |--------|-------|------|
 | `workflows` | `ship` | The `ship` workflow, in the background. Returns a run ID and dashboard URL |
-| `workflows` | `pr-review` | The `pr-review` workflow on an existing pull request |
+| `workflows` | `pr-review` | The `pr-review-basic` workflow on an existing pull request |
 | `workflows` | `sdd-design` | The `sdd-design` workflow |
 | `workflows` | `sdd-plan` | The `sdd-plan` workflow |
 | `workflows` | `sdd-implement` | The `sdd-implement` workflow |
