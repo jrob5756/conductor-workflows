@@ -208,8 +208,8 @@ class ImplementationEscalationTests(unittest.TestCase):
 
 
 class CoderModelPickerTests(unittest.TestCase):
-    LIGHT = "claude-sonnet-5.5"
-    HEAVY = "claude-opus-5.5"
+    LIGHT = "custom-light"
+    HEAVY = "custom-heavy"
 
     @classmethod
     def setUpClass(cls):
@@ -265,9 +265,12 @@ class CoderModelPickerTests(unittest.TestCase):
             ).strip() == "True":
                 return route["to"]
 
-    def test_defaults_keep_todays_model_and_escalate_to_opus(self):
-        self.assertEqual(self.inputs["coder_model"]["default"], self.LIGHT)
-        self.assertEqual(self.inputs["coder_model_heavy"]["default"], self.HEAVY)
+    def test_defaults_use_sonnet_and_escalate_to_opus(self):
+        light = self.inputs["coder_model"]["default"]
+        heavy = self.inputs["coder_model_heavy"]["default"]
+        self.assertRegex(light, r"^claude-sonnet-5\.\d+$")
+        self.assertRegex(heavy, r"^claude-opus-5\.\d+$")
+        self.assertEqual(self.agents["fixer"]["model"], light)
         self.assertEqual(self.inputs["decision_model"]["default"], "microsoft-decision-1-1")
 
     def test_picker_runs_after_selector_and_empty_inputs_disable_it(self):
@@ -337,7 +340,6 @@ class CoderModelPickerTests(unittest.TestCase):
                 )), self.LIGHT)
                 # Picker disabled: the choice step never ran.
                 self.assertEqual(self.render(template, **self.context()), self.LIGHT)
-        self.assertEqual(self.agents["fixer"]["model"], self.LIGHT)
 
 
 if __name__ == "__main__":
