@@ -54,7 +54,7 @@ workflow:
 
   runtime:
     provider: copilot
-    default_model: gpt-6.1-sol
+    default_model: gpt-6.2-sol
 
   input:
     fingerprint:
@@ -130,7 +130,7 @@ agents:
 
   - name: analyst
     description: Diagnoses one problem from its redacted evidence, decides whether it is an engine bug, a workflow bug, an environment problem or noise, and drafts a generic issue
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     reasoning:
       effort: medium
     plugins:
