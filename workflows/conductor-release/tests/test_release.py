@@ -124,6 +124,53 @@ class OriginTests(unittest.TestCase):
 class VerifyTests(unittest.TestCase):
     RUNS = (0, '[{"databaseId": 7, "url": "run-url"}]', "")
     TIMEOUT = (1, "", "failed to get run: net/http: TLS handshake timeout")
+    FAILED = (0, '{"status":"completed","conclusion":"failure","attempt":1}', "")
+    TEST_FAILURE = (0, json.dumps({"attempt": 1, "jobs": [
+        {"name": "Lint", "conclusion": "success"},
+        {"name": "Test (Python 3.12)", "conclusion": "failure"},
+        {"name": "Create Release", "conclusion": "skipped"},
+    ]}), "")
+
+    def test_reruns_failed_tag_tests_once_and_verifies_new_attempt(self):
+        assets = [{"name": name} for name in (*release.EXPECTED_ASSETS, "pkg.whl", "pkg.tar.gz")]
+        replies = [self.RUNS, self.FAILED, self.TEST_FAILURE, (0, "", ""),
+                   self.FAILED,  # GitHub still reports the original attempt briefly.
+                   (0, '{"status":"completed","conclusion":"success","attempt":2}', ""),
+                   (0, json.dumps({"assets": assets}), "")]
+        with mock.patch.object(release, "run", side_effect=replies) as run, \
+                mock.patch.object(release, "pin_identity") as pin, \
+                mock.patch.object(release.time, "sleep"), \
+                mock.patch.object(release, "cleanup", return_value=[]) as cleanup:
+            result = release.verify({"tag": "v0.1.51"})
+        pin.assert_called_once()
+        self.assertEqual(run.call_args_list[3].args[0],
+                         ["gh", "run", "rerun", "7", "-R", release.NAME_WITH_OWNER, "--failed"])
+        self.assertEqual(result["run_url"], "run-url")
+        self.assertEqual(result["assets"], sorted(a["name"] for a in assets))
+        cleanup.assert_called_once()
+
+    def test_persistent_tag_test_failure_still_fails_forward(self):
+        replies = [self.RUNS, self.FAILED, self.TEST_FAILURE, (0, "", ""),
+                   (0, '{"status":"completed","conclusion":"failure","attempt":2}', "")]
+        with mock.patch.object(release, "run", side_effect=replies) as run, \
+                mock.patch.object(release, "pin_identity"), mock.patch.object(release.time, "sleep"), \
+                mock.patch.object(release, "cleanup") as cleanup:
+            result = release.main(["verify", '{"tag":"v0.1.51"}'])
+        self.assertEqual(route("verify", result), "failed")
+        self.assertIn("fix forward", result["error"])
+        self.assertEqual(run.call_count, len(replies))
+        cleanup.assert_not_called()
+
+    def test_never_retries_publication_or_unknown_failures(self):
+        for jobs in ([], [{"name": "Create Release", "conclusion": "failure"}],
+                     [{"name": "Lint", "conclusion": "failure"},
+                      {"name": "Create Release", "conclusion": "skipped"}]):
+            replies = [self.RUNS, self.FAILED, (0, json.dumps({"attempt": 1, "jobs": jobs}), "")]
+            with self.subTest(jobs=jobs), mock.patch.object(release, "run", side_effect=replies), \
+                    mock.patch.object(release, "pin_identity") as pin:
+                result = release.main(["verify", '{"tag":"v0.1.51"}'])
+                self.assertIn("fix forward", result["error"])
+                pin.assert_not_called()
 
     def test_run_view_reconnects_after_tls_timeout(self):
         assets = [{"name": name} for name in (*release.EXPECTED_ASSETS, "pkg.whl", "pkg.tar.gz")]

@@ -481,6 +481,23 @@ def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
     return {"merge_sha": merge_sha}
 
 
+def only_tag_tests_failed(run_id: int) -> bool:
+    """Retry only the first test failure, never a possibly partial publication."""
+    detail = gh_json(["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "attempt,jobs"]) or {}
+    if detail.get("attempt") != 1:
+        return False
+    skipped_release = failed_test = False
+    for job in detail.get("jobs") or []:
+        name, conclusion = job.get("name", ""), job.get("conclusion")
+        if name == "Create Release" and conclusion == "skipped":
+            skipped_release = True
+        elif name.startswith("Test (Python ") and conclusion == "failure":
+            failed_test = True
+        elif conclusion != "success":
+            return False
+    return skipped_release and failed_test
+
+
 def verify(st: dict) -> dict:
     tag = st["tag"]
     deadline, run_id, url = time.monotonic() + RUN_APPEAR_SECONDS, None, ""
@@ -494,7 +511,8 @@ def verify(st: dict) -> dict:
         else:
             time.sleep(POLL_SECONDS)
     deadline = time.monotonic() + RUN_FINISH_SECONDS
-    view_args = ["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "status,conclusion"]
+    view_args = ["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "status,conclusion,attempt"]
+    reran = False
     while True:
         try:
             view = gh_json(view_args) or {}
@@ -503,8 +521,15 @@ def verify(st: dict) -> dict:
                 raise
             # Reconnect once with a fresh gh process, watching the same published tag's run.
             view = gh_json(view_args) or {}
-        if view.get("status") == "completed":
-            break
+        # GitHub can keep showing the completed first attempt after accepting a rerun.
+        if view.get("status") == "completed" and (not reran or (view.get("attempt") or 0) >= 2):
+            if (reran or view.get("conclusion") != "failure" or view.get("attempt") != 1
+                    or not only_tag_tests_failed(run_id)):
+                break
+            pin_identity()
+            must(["gh", "run", "rerun", str(run_id), "-R", NAME_WITH_OWNER, "--failed"])
+            reran = True
+            deadline = time.monotonic() + RUN_FINISH_SECONDS
         if time.monotonic() > deadline:
             raise ReleaseError(f"The Release workflow ({url}) did not finish within {RUN_FINISH_SECONDS}s.")
         time.sleep(POLL_SECONDS)

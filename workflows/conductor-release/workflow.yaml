@@ -29,8 +29,8 @@
 #     ↓                      push the tag (the release trigger)
 #     ↓  ↘ failed              main moved during CI: the PR is closed and the
 #     ↓                        retried pass re-cuts the release
-#   verify (script)          watch release.yml, check the GitHub Release's
-#     ↓                      assets, remove the worktree and branch
+#   verify (script)          watch release.yml, retry test-only failures once
+#     ↓                      before publication, check assets and clean up
 #   $end
 #
 # When there is something to release
@@ -367,7 +367,8 @@ agents:
     description: Watches the Release workflow for the tag, checks the GitHub Release's assets and cleans up the worktree and branch
     type: script
     command: python3
-    timeout: 3300
+    # Allow 45 minutes per attempt plus tag discovery and cleanup.
+    timeout: 6000
     input:
       - release_state.output
     args:
