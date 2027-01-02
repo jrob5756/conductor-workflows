@@ -131,9 +131,9 @@ class VerifyTests(unittest.TestCase):
         {"name": "Create Release", "conclusion": "skipped"},
     ]}), "")
 
-    def test_reruns_failed_tag_tests_once_and_verifies_new_attempt(self):
+    def test_job_view_reconnects_after_tls_timeout_and_reruns_failed_tests_once(self):
         assets = [{"name": name} for name in (*release.EXPECTED_ASSETS, "pkg.whl", "pkg.tar.gz")]
-        replies = [self.RUNS, self.FAILED, self.TEST_FAILURE, (0, "", ""),
+        replies = [self.RUNS, self.FAILED, self.TIMEOUT, self.TEST_FAILURE, (0, "", ""),
                    self.FAILED,  # GitHub still reports the original attempt briefly.
                    (0, '{"status":"completed","conclusion":"success","attempt":2}', ""),
                    (0, json.dumps({"assets": assets}), "")]
@@ -143,7 +143,10 @@ class VerifyTests(unittest.TestCase):
                 mock.patch.object(release, "cleanup", return_value=[]) as cleanup:
             result = release.verify({"tag": "v0.1.51"})
         pin.assert_called_once()
-        self.assertEqual(run.call_args_list[3].args[0],
+        self.assertEqual(run.call_args_list[2].args[0],
+                         ["gh", "run", "view", "7", "-R", release.NAME_WITH_OWNER, "--json", "attempt,jobs"])
+        self.assertEqual(run.call_args_list[2], run.call_args_list[3])
+        self.assertEqual(run.call_args_list[4].args[0],
                          ["gh", "run", "rerun", "7", "-R", release.NAME_WITH_OWNER, "--failed"])
         self.assertEqual(result["run_url"], "run-url")
         self.assertEqual(result["assets"], sorted(a["name"] for a in assets))
@@ -185,15 +188,16 @@ class VerifyTests(unittest.TestCase):
         cleanup.assert_called_once()
 
     def test_run_view_fails_after_repeated_timeout_or_permanent_error(self):
-        for failures in ([self.TIMEOUT, self.TIMEOUT], [(1, "", "HTTP 403")]):
-            with self.subTest(failures=failures), \
-                    mock.patch.object(release, "run", side_effect=[self.RUNS, *failures]) as run, \
-                    mock.patch.object(release, "cleanup") as cleanup:
-                result = release.main(["verify", '{"tag":"v0.1.51"}'])
-                self.assertEqual(route("verify", result), "failed")
-                self.assertIn(failures[-1][2], result["error"])
-                self.assertEqual(run.call_count, 1 + len(failures))
-                cleanup.assert_not_called()
+        for prefix in ([self.RUNS], [self.RUNS, self.FAILED]):
+            for failures in ([self.TIMEOUT, self.TIMEOUT], [(1, "", "HTTP 403")]):
+                with self.subTest(prefix=prefix, failures=failures), \
+                        mock.patch.object(release, "run", side_effect=prefix + failures) as run, \
+                        mock.patch.object(release, "cleanup") as cleanup:
+                    result = release.main(["verify", '{"tag":"v0.1.51"}'])
+                    self.assertEqual(route("verify", result), "failed")
+                    self.assertIn(failures[-1][2], result["error"])
+                    self.assertEqual(run.call_count, len(prefix) + len(failures))
+                    cleanup.assert_not_called()
 
 
 class RoutingTests(unittest.TestCase):

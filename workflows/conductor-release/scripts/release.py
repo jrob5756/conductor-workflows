@@ -481,9 +481,20 @@ def merge_tag(st: dict, pr: str, head_sha: str) -> dict:
     return {"merge_sha": merge_sha}
 
 
-def only_tag_tests_failed(run_id: int) -> bool:
+def run_view(run_id: int, fields: str, deadline: float) -> dict:
+    """Reconnect once with a fresh gh process for a transient read failure."""
+    args = ["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", fields]
+    try:
+        return gh_json(args) or {}
+    except ReleaseError as exc:
+        if not is_transient(str(exc)) or time.monotonic() >= deadline:
+            raise
+        return gh_json(args) or {}
+
+
+def only_tag_tests_failed(run_id: int, deadline: float) -> bool:
     """Retry only the first test failure, never a possibly partial publication."""
-    detail = gh_json(["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "attempt,jobs"]) or {}
+    detail = run_view(run_id, "attempt,jobs", deadline)
     if detail.get("attempt") != 1:
         return False
     skipped_release = failed_test = False
@@ -511,20 +522,13 @@ def verify(st: dict) -> dict:
         else:
             time.sleep(POLL_SECONDS)
     deadline = time.monotonic() + RUN_FINISH_SECONDS
-    view_args = ["run", "view", str(run_id), "-R", NAME_WITH_OWNER, "--json", "status,conclusion,attempt"]
     reran = False
     while True:
-        try:
-            view = gh_json(view_args) or {}
-        except ReleaseError as exc:
-            if not is_transient(str(exc)) or time.monotonic() >= deadline:
-                raise
-            # Reconnect once with a fresh gh process, watching the same published tag's run.
-            view = gh_json(view_args) or {}
+        view = run_view(run_id, "status,conclusion,attempt", deadline)
         # GitHub can keep showing the completed first attempt after accepting a rerun.
         if view.get("status") == "completed" and (not reran or (view.get("attempt") or 0) >= 2):
             if (reran or view.get("conclusion") != "failure" or view.get("attempt") != 1
-                    or not only_tag_tests_failed(run_id)):
+                    or not only_tag_tests_failed(run_id, deadline)):
                 break
             pin_identity()
             must(["gh", "run", "rerun", str(run_id), "-R", NAME_WITH_OWNER, "--failed"])
